@@ -30,6 +30,14 @@ try {
     Invoke-Store put $image $source /documents/known.txt
     Invoke-Store list $image
     Invoke-Store verify $image
+    $preview = (& $StoreExe show $image /documents/known.txt | Out-String)
+    if ($LASTEXITCODE -ne 0 -or
+        $preview -notmatch 'TEXT PREVIEW: /documents/known.txt' -or
+        $preview -notmatch 'NothingThere known test file' -or
+        $preview -notmatch 'CRC-32 verified') {
+        throw 'Verified text preview did not return the expected content and markers.'
+    }
+    Write-Host 'TEXT PREVIEW TEST PASSED - CRC-verified content was displayed'
     Invoke-Store get $image /documents/known.txt $exported
 
     $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash

@@ -9,7 +9,7 @@ evidence.
 Run from Administrator PowerShell:
 
 ```powershell
-Set-Location 'E:\Y3T1\DF\DF Project\ata-reader-test'
+Set-Location 'E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\ata-reader-test'
 .\nothingthere.exe --list
 Get-Disk | Format-Table Number,FriendlyName,SerialNumber,BusType,Size,IsOffline
 .\nothingthere.exe --disk 2

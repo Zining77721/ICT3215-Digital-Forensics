@@ -327,6 +327,39 @@ public:
         return true;
     }
 
+    bool ShowText(const std::string& rawPath) {
+        const auto path = NormalizePath(rawPath);
+        if (!path) return BadPath();
+        const auto found = nodes_.find(*path);
+        if (found == nodes_.end() || found->second.directory) {
+            std::cerr << "File does not exist.\n";
+            return false;
+        }
+        constexpr std::uint64_t kMaximumPreviewBytes = 1024ULL * 1024ULL;
+        if (found->second.dataSize > kMaximumPreviewBytes) {
+            std::cerr << "Text preview is limited to 1 MiB. Export the file instead.\n";
+            return false;
+        }
+        std::vector<std::uint8_t> data;
+        if (!ReadNodeData(found->second, data, true)) return false;
+        if (std::find(data.begin(), data.end(), static_cast<std::uint8_t>(0)) !=
+            data.end()) {
+            std::cerr << "The selected file contains NUL bytes and is not treated as text. "
+                         "Export it instead.\n";
+            return false;
+        }
+        std::cout << "TEXT PREVIEW: " << *path << " (" << data.size()
+                  << " bytes; CRC-32 verified)\n"
+                  << "--------------------\n";
+        if (!data.empty()) {
+            std::cout.write(reinterpret_cast<const char*>(data.data()),
+                            static_cast<std::streamsize>(data.size()));
+        }
+        if (data.empty() || data.back() != '\n') std::cout << "\n";
+        std::cout << "--------------------\nEND TEXT PREVIEW\n";
+        return true;
+    }
+
     bool Delete(const std::string& rawPath) {
         const auto path = NormalizePath(rawPath);
         if (!path) return BadPath();
@@ -601,6 +634,7 @@ void Usage(const char* executable) {
               << "  " << executable << " mkdir IMAGE /PATH\n"
               << "  " << executable << " put IMAGE SOURCE_FILE /STORE/PATH\n"
               << "  " << executable << " get IMAGE /STORE/PATH OUTPUT_FILE\n"
+              << "  " << executable << " show IMAGE /STORE/PATH\n"
               << "  " << executable << " delete IMAGE /STORE/PATH\n"
               << "  " << executable << " rename IMAGE /OLD/PATH /NEW/PATH\n"
               << "  " << executable << " list IMAGE\n"
@@ -631,6 +665,7 @@ int main(int argc, char** argv) {
     if (command == "mkdir" && argc == 4) return store.Mkdir(argv[3]) ? 0 : 3;
     if (command == "put" && argc == 5) return store.Put(argv[3], argv[4]) ? 0 : 3;
     if (command == "get" && argc == 5) return store.Get(argv[3], argv[4]) ? 0 : 3;
+    if (command == "show" && argc == 4) return store.ShowText(argv[3]) ? 0 : 3;
     if (command == "delete" && argc == 4) return store.Delete(argv[3]) ? 0 : 3;
     if (command == "rename" && argc == 5) return store.Rename(argv[3], argv[4]) ? 0 : 3;
     if (command == "list" && argc == 3) {

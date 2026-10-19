@@ -474,3 +474,914 @@ Append space: 5/131072 sectors used, 131067 sectors available
 Exported 52 bytes from /documents/known.txt
 
 [exit code 0]
+
+[2026-10-19 22:21:12] START List physical disks
+
+[2026-10-19 22:21:12] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:21:17] START List physical disks
+
+[2026-10-19 22:21:17] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:21:18] START List physical disks
+
+[2026-10-19 22:21:18] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:21:18] START List physical disks
+
+[2026-10-19 22:21:18] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:21:19] START List physical disks
+
+[2026-10-19 22:21:19] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:21:24] START List physical disks
+
+[2026-10-19 22:21:24] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:22:57] START ATA test on PhysicalDrive2
+
+[2026-10-19 22:22:57] ATA test on PhysicalDrive2
+Selected device:
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+Only ATA IDENTIFY and READ NATIVE MAX commands will be sent.
+
+ATA IDENTIFY transport: 16-byte SAT CDB
+ATA IDENTIFY succeeded:
+  model: BR60G
+  serial: SZHYPO15100802G0134
+  firmware: 20150818
+  current addressable sectors: 117231408
+  HPA feature reported: yes
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+DCO IDENTIFY succeeded:
+  revision: 0x2
+  maximum LBA field: 117231407
+  checksum: not provided
+  native sectors: 117231408
+  HPA state: disabled
+
+HPA READ NATIVE MAX: PASS
+DCO IDENTIFY: PASS
+VERDICT: PASS - basic ATA, HPA query, and DCO query passed through.
+
+[exit code 0]
+
+[2026-10-19 22:24:39] START Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+
+[2026-10-19 22:24:40] Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+Cannot open image: The file exists.
+
+[exit code 2]
+
+[2026-10-19 22:24:44] START Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+
+[2026-10-19 22:24:44] Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+Cannot open image: The file exists.
+
+[exit code 2]
+
+[2026-10-19 22:25:01] START Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+
+[2026-10-19 22:25:02] Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+Created NothingThere filesystem image: E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+  size: 64 MiB
+  sectors: 131072
+
+[exit code 0]
+
+[2026-10-19 22:25:03] START Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+
+[2026-10-19 22:25:03] Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+Cannot open image: The file exists.
+
+[exit code 2]
+
+[2026-10-19 22:26:22] START Create directory /documents/known.txt
+
+[2026-10-19 22:26:22] Create directory /documents/known.txt
+Parent directory does not exist: /documents
+
+[exit code 3]
+
+[2026-10-19 22:27:28] START Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+
+[2026-10-19 22:27:28] Create vault E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+Created NothingThere filesystem image: E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\Test Evidence\vault.nth
+  size: 64 MiB
+  sectors: 131072
+
+[exit code 0]
+
+[2026-10-19 22:27:52] START Create directory /documents
+
+[2026-10-19 22:27:52] Create directory /documents
+
+[exit code 0]
+
+[2026-10-19 22:29:06] START Verify vault integrity
+
+[2026-10-19 22:29:06] Verify vault integrity
+VERIFY PASS - journal, bounds, and CRC-32 checked for 0 live file(s).
+
+[exit code 0]
+
+[2026-10-19 22:29:47] START Import file to /documents/known.txt
+
+[2026-10-19 22:29:47] Import file to /documents/known.txt
+Stored 28 bytes at /documents/known.txt
+
+[exit code 0]
+
+[2026-10-19 22:30:23] START Read-only HPA plan for PhysicalDrive2
+
+[2026-10-19 22:30:24] Read-only HPA plan for PhysicalDrive2
+NOTHINGTHERE HPA PLAN (READ-ONLY)
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+Plan summary:
+  ATA model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  logical sector size: 512 bytes
+  current/native sectors: 117231408 / 117231408
+  partition style: MBR
+  partition entries: 4
+  last partition end sector: 117086208
+  requested hidden area: 64 MiB (131072 sectors)
+  planned visible sectors: 117100336
+  planned hidden LBA range: 117100336..117231407
+
+PLAN VERDICT: READY - the ATA path, HPA capability, capacity values, and partition boundary passed the read-only checks.
+No disk sectors or HPA settings were changed.
+
+[exit code 0]
+
+[2026-10-19 22:31:52] START Set PhysicalDrive2 offline
+
+[2026-10-19 22:31:58] Set PhysicalDrive2 offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 22:32:06] START Write and verify vault image on PhysicalDrive2
+
+[2026-10-19 22:32:07] Write and verify vault image on PhysicalDrive2
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE WRITE
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+Type exactly 'WRITE HPA IMAGE PHYSICALDRIVE2' to continue: VERDICT: PASS - image write, flush, and byte-for-byte disk read-back verification succeeded.
+
+[exit code 0]
+
+[2026-10-19 22:32:21] START Create temporary HPA on PhysicalDrive2
+
+[2026-10-19 22:32:21] Create temporary HPA on PhysicalDrive2
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117231408
+  native sectors: 117231408
+  requested sectors after command: 117100336
+Type exactly 'CREATE HPA PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117100336 visible sectors. The temporary HPA is active.
+
+[exit code 0]
+
+[2026-10-19 22:33:06] START Bring PhysicalDrive2 online and open File Explorer
+
+[2026-10-19 22:33:10] Bring PhysicalDrive2 online and open File Explorer
+Normal disk is online at F:\
+
+[exit code 0]
+
+[2026-10-19 22:35:38] START List physical disks
+
+[2026-10-19 22:35:38] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:35:38] START ATA test on PhysicalDrive2
+
+[2026-10-19 22:35:39] ATA test on PhysicalDrive2
+Selected device:
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+Only ATA IDENTIFY and READ NATIVE MAX commands will be sent.
+
+ATA IDENTIFY transport: 16-byte SAT CDB
+ATA IDENTIFY succeeded:
+  model: BR60G
+  serial: SZHYPO15100802G0134
+  firmware: 20150818
+  current addressable sectors: 117100336
+  HPA feature reported: yes
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+DCO IDENTIFY succeeded:
+  revision: 0x2
+  maximum LBA field: 117231407
+  checksum: not provided
+  native sectors: 117231408
+  HPA state: enabled (131072 sectors hidden)
+
+HPA READ NATIVE MAX: PASS
+DCO IDENTIFY: PASS
+VERDICT: PASS - basic ATA, HPA query, and DCO query passed through.
+
+[exit code 0]
+
+[2026-10-19 22:36:37] START Guided step 1/5: take the disk offline
+
+[2026-10-19 22:36:40] Guided step 1/5: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 22:36:40] START Guided step 2/5: expose the hidden range
+
+[2026-10-19 22:36:40] Guided step 2/5: expose the hidden range
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117100336
+  native sectors: 117231408
+  requested sectors after command: 117231408
+Type exactly 'RESTORE NATIVE PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117231408 visible sectors. Native capacity is exposed.
+
+[exit code 0]
+
+[2026-10-19 22:36:41] START Guided step 3/5: read the HPA into a working vault
+
+[2026-10-19 22:36:41] Guided step 3/5: read the HPA into a working vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE READ
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+VERDICT: PASS - exposed HPA range was exported to a new image.
+
+[exit code 0]
+
+[2026-10-19 22:36:41] START Guided step 4/5: verify the recovered vault
+
+[2026-10-19 22:36:41] Guided step 4/5: verify the recovered vault
+VERIFY PASS - journal, bounds, and CRC-32 checked for 1 live file(s).
+
+[exit code 0]
+
+[2026-10-19 22:36:41] START Guided step 5/5: display concealed files
+
+[2026-10-19 22:36:41] Guided step 5/5: display concealed files
+TYPE  SIZE        PATH
+DIR            0  /documents
+FILE          28  /documents/known.txt
+
+Append space: 5/131072 sectors used, 131067 sectors available
+
+[exit code 0]
+
+[2026-10-19 22:37:40] START Guided step 1/4: take the disk offline
+
+[2026-10-19 22:37:44] Guided step 1/4: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 22:37:44] START Guided step 2/4: write and verify the updated vault
+
+[2026-10-19 22:37:45] Guided step 2/4: write and verify the updated vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE WRITE
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+Type exactly 'WRITE HPA IMAGE PHYSICALDRIVE2' to continue: VERDICT: PASS - image write, flush, and byte-for-byte disk read-back verification succeeded.
+
+[exit code 0]
+
+[2026-10-19 22:37:45] START Guided step 3/4: conceal the vault with an HPA
+
+[2026-10-19 22:37:45] Guided step 3/4: conceal the vault with an HPA
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117231408
+  native sectors: 117231408
+  requested sectors after command: 117100336
+Type exactly 'CREATE HPA PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117100336 visible sectors. The temporary HPA is active.
+
+[exit code 0]
+
+[2026-10-19 22:37:45] START Guided step 4/4: bring the normal NTFS disk online
+
+[2026-10-19 22:37:49] Guided step 4/4: bring the normal NTFS disk online
+Normal disk is online at F:\
+
+[exit code 0]
+
+[2026-10-19 22:56:24] START List physical disks
+
+[2026-10-19 22:56:24] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 22:56:52] START ATA test on PhysicalDrive2
+
+[2026-10-19 22:56:53] ATA test on PhysicalDrive2
+Selected device:
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+Only ATA IDENTIFY and READ NATIVE MAX commands will be sent.
+
+ATA IDENTIFY transport: 16-byte SAT CDB
+ATA IDENTIFY succeeded:
+  model: BR60G
+  serial: SZHYPO15100802G0134
+  firmware: 20150818
+  current addressable sectors: 117100336
+  HPA feature reported: yes
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+DCO IDENTIFY succeeded:
+  revision: 0x2
+  maximum LBA field: 117231407
+  checksum: not provided
+  native sectors: 117231408
+  HPA state: enabled (131072 sectors hidden)
+
+HPA READ NATIVE MAX: PASS
+DCO IDENTIFY: PASS
+VERDICT: PASS - basic ATA, HPA query, and DCO query passed through.
+
+[exit code 0]
+
+[2026-10-19 22:57:30] START Create vault E:\Y3T1\DF\DF Project\Test Evidence\testing1.nth
+
+[2026-10-19 22:57:30] Create vault E:\Y3T1\DF\DF Project\Test Evidence\testing1.nth
+Created NothingThere filesystem image: E:\Y3T1\DF\DF Project\Test Evidence\testing1.nth
+  size: 64 MiB
+  sectors: 131072
+
+[exit code 0]
+
+[2026-10-19 22:59:12] START Import file to /documents/known.txt
+
+[2026-10-19 22:59:12] Import file to /documents/known.txt
+Parent directory does not exist: /documents
+
+[exit code 3]
+
+[2026-10-19 23:01:16] START Import file to /documents/testing1.txt
+
+[2026-10-19 23:01:16] Import file to /documents/testing1.txt
+Parent directory does not exist: /documents
+
+[exit code 3]
+
+[2026-10-19 23:01:45] START Import file to /testing1.txt
+
+[2026-10-19 23:01:45] Import file to /testing1.txt
+Stored 0 bytes at /testing1.txt
+
+[exit code 0]
+
+[2026-10-19 23:03:03] START Import file to /testing1.txt
+
+[2026-10-19 23:03:03] Import file to /testing1.txt
+Stored 11 bytes at /testing1.txt
+
+[exit code 0]
+
+[2026-10-19 23:03:37] START Setup step 1/5: verify the working vault
+
+[2026-10-19 23:03:37] Setup step 1/5: verify the working vault
+VERIFY PASS - journal, bounds, and CRC-32 checked for 1 live file(s).
+
+[exit code 0]
+
+[2026-10-19 23:03:37] START Setup step 2/5: validate the HPA boundary (read-only)
+
+[2026-10-19 23:03:37] Setup step 2/5: validate the HPA boundary (read-only)
+NOTHINGTHERE HPA PLAN (READ-ONLY)
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+REFUSED: the disk already has a capacity restriction or returned inconsistent capacity data. Restore/audit it before planning a new HPA.
+
+[exit code 37]
+
+[2026-10-19 23:05:39] START Restore native capacity on PhysicalDrive2
+
+[2026-10-19 23:05:39] Restore native capacity on PhysicalDrive2
+REFUSED: disk must be offline. Run:
+  Set-Disk -Number 2 -IsOffline $true
+
+[exit code 53]
+
+[2026-10-19 23:05:45] START Set PhysicalDrive2 offline
+
+[2026-10-19 23:05:50] Set PhysicalDrive2 offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:05:51] START Restore native capacity on PhysicalDrive2
+
+[2026-10-19 23:05:52] Restore native capacity on PhysicalDrive2
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117100336
+  native sectors: 117231408
+  requested sectors after command: 117231408
+Type exactly 'RESTORE NATIVE PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117231408 visible sectors. Native capacity is exposed.
+
+[exit code 0]
+
+[2026-10-19 23:06:07] START Bring PhysicalDrive2 online and open File Explorer
+
+[2026-10-19 23:06:11] Bring PhysicalDrive2 online and open File Explorer
+Normal disk is online at F:\
+
+[exit code 0]
+
+[2026-10-19 23:06:18] START Setup step 1/5: verify the working vault
+
+[2026-10-19 23:06:18] Setup step 1/5: verify the working vault
+VERIFY PASS - journal, bounds, and CRC-32 checked for 1 live file(s).
+
+[exit code 0]
+
+[2026-10-19 23:06:18] START Setup step 2/5: validate the HPA boundary (read-only)
+
+[2026-10-19 23:06:18] Setup step 2/5: validate the HPA boundary (read-only)
+NOTHINGTHERE HPA PLAN (READ-ONLY)
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+Plan summary:
+  ATA model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  logical sector size: 512 bytes
+  current/native sectors: 117231408 / 117231408
+  partition style: MBR
+  partition entries: 4
+  last partition end sector: 117086208
+  requested hidden area: 64 MiB (131072 sectors)
+  planned visible sectors: 117100336
+  planned hidden LBA range: 117100336..117231407
+
+PLAN VERDICT: READY - the ATA path, HPA capability, capacity values, and partition boundary passed the read-only checks.
+No disk sectors or HPA settings were changed.
+
+[exit code 0]
+
+[2026-10-19 23:06:18] START Setup step 3/5: take the disk offline
+
+[2026-10-19 23:06:21] Setup step 3/5: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:06:21] START Setup step 4/5: write, flush, and verify the vault
+
+[2026-10-19 23:06:22] Setup step 4/5: write, flush, and verify the vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE WRITE
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+Type exactly 'WRITE HPA IMAGE PHYSICALDRIVE2' to continue: VERDICT: PASS - image write, flush, and byte-for-byte disk read-back verification succeeded.
+
+[exit code 0]
+
+[2026-10-19 23:06:22] START Setup step 5/5: conceal the vault with an HPA
+
+[2026-10-19 23:06:23] Setup step 5/5: conceal the vault with an HPA
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117231408
+  native sectors: 117231408
+  requested sectors after command: 117100336
+Type exactly 'CREATE HPA PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117100336 visible sectors. The temporary HPA is active.
+
+[exit code 0]
+
+[2026-10-19 23:09:34] START Guided step 1/5: take the disk offline
+
+[2026-10-19 23:09:39] Guided step 1/5: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:09:39] START Guided step 2/5: expose the hidden range
+
+[2026-10-19 23:09:39] Guided step 2/5: expose the hidden range
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+
+HPA CAPACITY CHANGE (TEMPORARY UNTIL POWER CYCLE)
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  current sectors: 117100336
+  native sectors: 117231408
+  requested sectors after command: 117231408
+Type exactly 'RESTORE NATIVE PHYSICALDRIVE2' to continue: ATA IDENTIFY transport: 16-byte SAT CDB
+VERDICT: PASS - ATA IDENTIFY verified 117231408 visible sectors. Native capacity is exposed.
+
+[exit code 0]
+
+[2026-10-19 23:09:39] START Guided step 3/5: read the HPA into a working vault
+
+[2026-10-19 23:09:39] Guided step 3/5: read the HPA into a working vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE READ
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+VERDICT: PASS - exposed HPA range was exported to a new image.
+
+[exit code 0]
+
+[2026-10-19 23:09:39] START Guided step 4/5: verify the recovered vault
+
+[2026-10-19 23:09:39] Guided step 4/5: verify the recovered vault
+VERIFY PASS - journal, bounds, and CRC-32 checked for 1 live file(s).
+
+[exit code 0]
+
+[2026-10-19 23:09:39] START Guided step 5/5: display concealed files
+
+[2026-10-19 23:09:39] Guided step 5/5: display concealed files
+TYPE  SIZE        PATH
+FILE          11  /testing1.txt
+
+Append space: 5/131072 sectors used, 131067 sectors available
+
+[exit code 0]
+
+[2026-10-19 23:10:04] START View concealed text file /testing1.txt
+
+[2026-10-19 23:10:04] View concealed text file /testing1.txt
+TEXT PREVIEW: /testing1.txt (11 bytes; CRC-32 verified)
+--------------------
+testing1111
+--------------------
+END TEXT PREVIEW
+
+[exit code 0]
+
+[2026-10-19 23:10:28] START Set PhysicalDrive2 offline
+
+[2026-10-19 23:10:31] Set PhysicalDrive2 offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:10:33] START Restore native capacity on PhysicalDrive2
+
+[2026-10-19 23:10:33] Restore native capacity on PhysicalDrive2
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA is already disabled; no capacity change is required.
+
+[exit code 0]
+
+[2026-10-19 23:10:43] START Delete /testing1.txt
+
+[2026-10-19 23:10:43] Delete /testing1.txt
+Deleted /testing1.txt
+
+[exit code 0]
+
+[2026-10-19 23:10:54] START Guided step 1/5: take the disk offline
+
+[2026-10-19 23:10:57] Guided step 1/5: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:10:57] START Guided step 2/5: expose the hidden range
+
+[2026-10-19 23:10:58] Guided step 2/5: expose the hidden range
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA is already disabled; no capacity change is required.
+
+[exit code 0]
+
+[2026-10-19 23:10:58] START Guided step 3/5: read the HPA into a working vault
+
+[2026-10-19 23:10:58] Guided step 3/5: read the HPA into a working vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE READ
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+VERDICT: PASS - exposed HPA range was exported to a new image.
+
+[exit code 0]
+
+[2026-10-19 23:10:58] START Guided step 4/5: verify the recovered vault
+
+[2026-10-19 23:10:58] Guided step 4/5: verify the recovered vault
+VERIFY PASS - journal, bounds, and CRC-32 checked for 1 live file(s).
+
+[exit code 0]
+
+[2026-10-19 23:10:58] START Guided step 5/5: display concealed files
+
+[2026-10-19 23:10:58] Guided step 5/5: display concealed files
+TYPE  SIZE        PATH
+FILE          11  /testing1.txt
+
+Append space: 5/131072 sectors used, 131067 sectors available
+
+[exit code 0]
+
+[2026-10-19 23:11:05] START View concealed text file /testing1.txt
+
+[2026-10-19 23:11:05] View concealed text file /testing1.txt
+TEXT PREVIEW: /testing1.txt (11 bytes; CRC-32 verified)
+--------------------
+testing1111
+--------------------
+END TEXT PREVIEW
+
+[exit code 0]
+
+[2026-10-19 23:11:15] START Destroy HPA data on PhysicalDrive2
+
+[2026-10-19 23:11:16] Destroy HPA data on PhysicalDrive2
+DESTRUCTION MODE: the final 64 MiB will be overwritten with zeros and read back.
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE WRITE
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+Type exactly 'DESTROY HPA PHYSICALDRIVE2' to continue: VERDICT: PASS - image write, flush, and byte-for-byte disk read-back verification succeeded.
+DESTRUCTION VERDICT: PASS - the selected final range is zeroed; native capacity remains exposed.
+
+[exit code 0]
+
+[2026-10-19 23:11:28] START Guided step 1/5: take the disk offline
+
+[2026-10-19 23:11:31] Guided step 1/5: take the disk offline
+Disk is offline and ready for protected raw access.
+
+[exit code 0]
+
+[2026-10-19 23:11:31] START Guided step 2/5: expose the hidden range
+
+[2026-10-19 23:11:31] Guided step 2/5: expose the hidden range
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA is already disabled; no capacity change is required.
+
+[exit code 0]
+
+[2026-10-19 23:11:31] START Guided step 3/5: read the HPA into a working vault
+
+[2026-10-19 23:11:31] Guided step 3/5: read the HPA into a working vault
+ATA IDENTIFY transport: 16-byte SAT CDB
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+HPA IMAGE READ
+  disk: PhysicalDrive2
+  model: BR60G
+  ATA serial: SZHYPO15100802G0134
+  byte count: 67108864
+  disk LBA range: 117100336..117231407
+VERDICT: PASS - exposed HPA range was exported to a new image.
+
+[exit code 0]
+
+[2026-10-19 23:11:31] START Guided step 4/5: verify the recovered vault
+
+[2026-10-19 23:11:31] Guided step 4/5: verify the recovered vault
+No valid NothingThere superblock was found.
+
+[exit code 2]
+
+[2026-10-19 23:11:36] START View concealed text file /testing1.txt
+
+[2026-10-19 23:11:36] View concealed text file /testing1.txt
+No valid NothingThere superblock was found.
+
+[exit code 2]
+
+[2026-10-19 23:23:12] START List physical disks
+
+[2026-10-19 23:23:12] List physical disks
+PhysicalDrive0  bus=NVMe
+  vendor=(not reported)  product=UMIS RPJYJ1T24MLR1HWY  revision=1.2L06B1
+  serial=5CDF_B804_3160_3B4C.
+PhysicalDrive1  bus=NVMe
+  vendor=(not reported)  product=HFS001TEJ9X110N  revision=51070C30
+  serial=0000_0000_0000_0000_ACE4_2E00_4A03_D323.
+PhysicalDrive2  bus=USB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+[exit code 0]
+
+[2026-10-19 23:23:19] START ATA test on PhysicalDrive2
+
+[2026-10-19 23:23:19] ATA test on PhysicalDrive2
+Selected device:
+PhysicalDrive2  bus=USB  size=55.90 GiB
+  vendor=SSK  product=(not reported)  revision=7801
+  serial=DD56419883915
+
+Only ATA IDENTIFY and READ NATIVE MAX commands will be sent.
+
+ATA IDENTIFY transport: 16-byte SAT CDB
+ATA IDENTIFY succeeded:
+  model: BR60G
+  serial: SZHYPO15100802G0134
+  firmware: 20150818
+  current addressable sectors: 117231408
+  HPA feature reported: yes
+48-bit native-max result failed validation; trying the legacy command in a 16-byte SAT CDB.
+HPA query transport: legacy READ NATIVE MAX ADDRESS in 16-byte SAT CDB
+DCO IDENTIFY succeeded:
+  revision: 0x2
+  maximum LBA field: 117231407
+  checksum: not provided
+  native sectors: 117231408
+  HPA state: disabled
+
+HPA READ NATIVE MAX: PASS
+DCO IDENTIFY: PASS
+VERDICT: PASS - basic ATA, HPA query, and DCO query passed through.
+
+[exit code 0]

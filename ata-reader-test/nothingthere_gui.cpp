@@ -63,12 +63,21 @@ enum ControlId {
     ID_SAVE_AND_HIDE,
     ID_SHOW_NORMAL,
     ID_ONLINE,
+    ID_SETUP_HELP,
+    ID_PREPARE_HIDE,
+    ID_PREVIEW_TEXT,
+    ID_VERIFY_AND_OPEN,
+    ID_EXPOSE_EXISTING,
+    ID_TABS,
 };
 
 enum class GuidedFlow {
     None,
+    PrepareAndHide,
     OpenHidden,
     SaveAndHide,
+    VerifyAndOpen,
+    ExposeExisting,
 };
 
 struct GuidedState {
@@ -111,8 +120,14 @@ HWND g_output{};
 HWND g_status{};
 HWND g_vaultList{};
 HWND g_tooltip{};
+HWND g_tabs{};
+HWND g_modeLabel{};
+HWND g_nextAction{};
+HWND g_locationLabel{};
 bool g_busy{};
+int g_currentTab{};
 std::vector<HWND> g_actionButtons;
+std::vector<HWND> g_pages;
 GuidedState g_guided;
 
 std::wstring GetText(HWND control) {
@@ -125,6 +140,19 @@ std::wstring GetText(HWND control) {
 
 void SetText(HWND control, const std::wstring& value) {
     SetWindowTextW(control, value.c_str());
+}
+
+void ClearVaultUi(bool clearWorkingCopy) {
+    if (g_vaultList) ListView_DeleteAllItems(g_vaultList);
+    if (g_vaultPath) SetText(g_vaultPath, L"");
+    if (g_newPath) SetText(g_newPath, L"");
+    if (g_localFile) SetText(g_localFile, L"");
+    if (clearWorkingCopy && g_image) SetText(g_image, L"");
+}
+
+bool StartsNewConsoleRound(int id) {
+    return id != ID_BROWSE_IMAGE && id != ID_BROWSE_LOCAL &&
+           id != ID_HELP && id != ID_SETUP_HELP && id != ID_CLEAR_LOG;
 }
 
 std::wstring Quote(const std::wstring& value) {
@@ -356,6 +384,66 @@ HWND AddButton(HWND parent, const wchar_t* text, int x, int y, int width,
     return button;
 }
 
+HWND AddTallButton(HWND parent, const wchar_t* text, int x, int y, int width,
+                   int id, bool dangerous = false) {
+    HWND button = AddControl(parent, L"BUTTON", text,
+        WS_TABSTOP | BS_OWNERDRAW,
+        x, y, width, 48, id);
+    SetWindowLongPtrW(button, GWLP_USERDATA, dangerous ? 11 : 10);
+    g_actionButtons.push_back(button);
+    return button;
+}
+
+bool DrawActionButton(const DRAWITEMSTRUCT& draw) {
+    if (draw.CtlType != ODT_BUTTON) return false;
+    const LONG_PTR kind = GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA);
+    if (kind != 10 && kind != 11) return false;
+    const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
+    COLORREF color = disabled ? RGB(145, 151, 158) :
+        (kind == 11 ? RGB(151, 72, 58) : RGB(25, 108, 157));
+    if (pressed && !disabled)
+        color = kind == 11 ? RGB(120, 55, 45) : RGB(18, 82, 122);
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(draw.hDC, &draw.rcItem, brush);
+    DeleteObject(brush);
+    FrameRect(draw.hDC, &draw.rcItem,
+              reinterpret_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+    std::array<wchar_t, 256> label{};
+    GetWindowTextW(draw.hwndItem, label.data(), static_cast<int>(label.size()));
+    SetBkMode(draw.hDC, TRANSPARENT);
+    SetTextColor(draw.hDC, RGB(255, 255, 255));
+    // Keep short primary actions visually prominent, but use the normal UI font
+    // for longer labels so their full meaning remains visible at 100% scaling.
+    const HFONT buttonFont = wcslen(label.data()) > 28 ? g_font : g_headingFont;
+    HFONT previous = static_cast<HFONT>(SelectObject(draw.hDC, buttonFont));
+    RECT textRect = draw.rcItem;
+    DrawTextW(draw.hDC, label.data(), -1, &textRect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(draw.hDC, previous);
+    if ((draw.itemState & ODS_FOCUS) != 0) {
+        RECT focus = draw.rcItem;
+        InflateRect(&focus, -4, -4);
+        DrawFocusRect(draw.hDC, &focus);
+    }
+    return true;
+}
+
+void ShowTabPage(int index) {
+    for (std::size_t page = 0; page < g_pages.size(); ++page)
+        ShowWindow(g_pages[page], static_cast<int>(page) == index ? SW_SHOW : SW_HIDE);
+}
+
+LRESULT CALLBACK PageSubclassProcedure(HWND page, UINT message, WPARAM wParam,
+                                       LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (message == WM_COMMAND || message == WM_NOTIFY || message == WM_DRAWITEM) {
+        HWND tab = GetParent(page);
+        HWND window = tab ? GetParent(tab) : nullptr;
+        if (window) return SendMessageW(window, message, wParam, lParam);
+    }
+    return DefSubclassProc(page, message, wParam, lParam);
+}
+
 void AddTip(HWND control, const wchar_t* text) {
     if (!g_tooltip || !control) return;
     TOOLINFOW tip{sizeof(tip)};
@@ -449,7 +537,122 @@ void ResetGuided() {
     g_guided = {};
 }
 
-void ContinueGuided(HWND window) {
+void ContinueGuided(HWND window, const std::wstring& previousOutput) {
+    if (g_guided.flow == GuidedFlow::PrepareAndHide) {
+        if (g_guided.stage == 1) {
+            g_guided.stage = 2;
+            RunHardware(window,
+                {L"--plan-hpa", L"--disk", g_guided.disk,
+                 L"--size-mib", g_guided.size},
+                L"Setup step 2/5: validate the HPA boundary (read-only)");
+        } else if (g_guided.stage == 2) {
+            g_guided.stage = 3;
+            RunAsync(window, OfflineCommand(g_guided.disk),
+                     L"Setup step 3/5: take the disk offline");
+        } else if (g_guided.stage == 3) {
+            g_guided.stage = 4;
+            const std::wstring phrase = L"WRITE HPA IMAGE PHYSICALDRIVE" + g_guided.disk;
+            RunHardware(window,
+                {L"--write-hpa-image", L"--disk", g_guided.disk,
+                 L"--image", g_guided.image, L"--serial", g_guided.serial},
+                L"Setup step 4/5: write, flush, and verify the vault",
+                NarrowAscii(phrase) + "\r\n");
+        } else if (g_guided.stage == 4) {
+            g_guided.stage = 5;
+            const std::wstring phrase = L"CREATE HPA PHYSICALDRIVE" + g_guided.disk;
+            RunHardware(window,
+                {L"--create-hpa", L"--disk", g_guided.disk,
+                 L"--size-mib", g_guided.size, L"--serial", g_guided.serial},
+                L"Setup step 5/5: conceal the vault with an HPA",
+                NarrowAscii(phrase) + "\r\n");
+        } else {
+            ResetGuided();
+            SetText(g_status, L"Vault concealed — verify the state, then prepare or open the normal disk");
+            SetText(g_modeLabel, L"CURRENT MODE: HPA CONCEALED");
+            SetText(g_nextAction,
+                L"Go to Normal Disk. Verify the HPA and open File Explorer. On the first run, create the visible NTFS volume there.");
+            SetText(g_locationLabel,
+                L"FILES ARE NOW HIDDEN IN THE HPA — stored in the final physical sectors, outside Windows' reported capacity.");
+            MessageBoxW(window,
+                L"The safety plan passed, the vault was written and read back byte-for-byte, and ATA IDENTIFY verified the reduced capacity.\n\n"
+                L"The vault is now in the disk's final HPA sectors. It has no drive letter and is not browsable in File Explorer.",
+                L"Vault hidden successfully", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+
+    if (g_guided.flow == GuidedFlow::VerifyAndOpen) {
+        if (g_guided.stage == 1) {
+            if (previousOutput.find(L"HPA state: enabled") == std::wstring::npos) {
+                ResetGuided();
+                SetText(g_status, L"Normal disk not opened — HPA is not confirmed as enabled");
+                MessageBoxW(window,
+                    L"NothingThere did not find 'HPA state: enabled' in the ATA result. The normal disk was not brought online.\n\n"
+                    L"Conceal the vault first, then try again.",
+                    L"HPA is not concealed", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            g_guided.stage = 2;
+            RunAsync(window, OnlineAndOpenCommand(g_guided.disk),
+                     L"Normal-disk step 2/2: bring NTFS online and open File Explorer");
+        } else {
+            ResetGuided();
+            SetText(g_status, L"Normal disk online — hidden vault remains outside visible capacity");
+            SetText(g_locationLabel,
+                L"FILES REMAIN HIDDEN IN THE HPA — File Explorer can see only the separate visible NTFS partition.");
+        }
+        return;
+    }
+
+    if (g_guided.flow == GuidedFlow::ExposeExisting) {
+        if (g_guided.stage == 1) {
+            if (previousOutput.find(L"HPA state: enabled") == std::wstring::npos) {
+                ResetGuided();
+                SetText(g_status, L"No active HPA was confirmed; nothing was exposed");
+                MessageBoxW(window,
+                    L"The read-only ATA inspection did not report 'HPA state: enabled'.\n\n"
+                    L"NothingThere left the disk unchanged. Review the live console before proceeding.",
+                    L"No active HPA confirmed", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            g_guided.stage = 2;
+            RunAsync(window, OfflineCommand(g_guided.disk),
+                     L"Expose step 2/4: take the disk offline");
+        } else if (g_guided.stage == 2) {
+            g_guided.stage = 3;
+            const std::wstring phrase = L"RESTORE NATIVE PHYSICALDRIVE" + g_guided.disk;
+            RunHardware(window,
+                {L"--restore-native", L"--disk", g_guided.disk,
+                 L"--serial", g_guided.serial},
+                L"Expose step 3/4: restore native capacity without erasing sectors",
+                NarrowAscii(phrase) + "\r\n");
+        } else if (g_guided.stage == 3) {
+            g_guided.stage = 4;
+            RunHardware(window, {L"--disk", g_guided.disk},
+                        L"Expose step 4/4: verify that the HPA is disabled");
+        } else {
+            const bool disabled =
+                previousOutput.find(L"HPA state: disabled") != std::wstring::npos;
+            ResetGuided();
+            if (!disabled) {
+                SetText(g_status, L"Exposure could not be verified — keep the disk offline");
+                MessageBoxW(window,
+                    L"Native capacity was not verified. Keep the disk offline and inspect the console.",
+                    L"Exposure inconclusive", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            SetText(g_status, L"Existing HPA exposed and verified — disk remains offline");
+            SetText(g_modeLabel, L"CURRENT MODE: NATIVE CAPACITY EXPOSED / DISK OFFLINE");
+            SetText(g_locationLabel,
+                L"HPA RANGE EXPOSED — hidden sectors were not erased; keep the disk offline, then recover or overwrite the vault.");
+            MessageBoxW(window,
+                L"The existing HPA was detected, the disk was taken offline, native capacity was restored, and ATA verified that the HPA is disabled.\n\n"
+                L"The hidden sectors were not erased. Recover them, or return to Setup & hide to replace the vault.",
+                L"Existing HPA exposed", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+
     if (g_guided.flow == GuidedFlow::OpenHidden) {
         if (g_guided.stage == 1) {
             g_guided.stage = 2;
@@ -477,6 +680,11 @@ void ContinueGuided(HWND window) {
         } else {
             ResetGuided();
             SetText(g_status, L"Hidden vault is open — import, export, rename or delete files below");
+            SetText(g_modeLabel, L"CURRENT MODE: HIDDEN VAULT OPEN");
+            SetText(g_nextAction,
+                L"Edit or export files on the Hidden vault tab. When finished, use Save changes & return to normal disk.");
+            SetText(g_locationLabel,
+                L"VAULT OPEN IN A LOCAL WORKING COPY — the recovered .nth path is shown above; the normal NTFS disk is offline.");
             MessageBoxW(window,
                 L"The HPA was exposed, copied into a verified working vault, and its files are now listed.\n\n"
                 L"Make changes in the Vault files section. When finished, click “Save changes && return to normal disk”.",
@@ -508,7 +716,17 @@ void ContinueGuided(HWND window) {
                      L"Guided step 4/4: bring the normal NTFS disk online");
         } else {
             ResetGuided();
+            ClearVaultUi(true);
+            SetText(g_output,
+                L"HIDDEN-VAULT SESSION CLOSED\r\n"
+                L"File names, paths and preview text were cleared from this window.\r\n"
+                L"The on-disk HPA was verified and re-enabled. The local .nth working copy still exists until you remove it yourself.\r\n");
             SetText(g_status, L"Normal disk mode — concealed vault protected, Windows volume online");
+            SetText(g_modeLabel, L"CURRENT MODE: NORMAL DISK ONLINE / HPA CONCEALED");
+            SetText(g_nextAction,
+                L"Use the NTFS drive normally in File Explorer. To access concealed files, return here and choose Open Hidden Vault.");
+            SetText(g_locationLabel,
+                L"FILES ARE HIDDEN IN THE HPA — on-screen file names were cleared; any local .nth working copy still exists separately.");
             MessageBoxW(window,
                 L"The vault was written and verified, the HPA was enabled, and the normal Windows volume was brought online.\n\n"
                 L"The visible drive may show a small amount used by NTFS metadata. That is normal.",
@@ -529,6 +747,25 @@ void CaptureAtaSerial(const std::wstring& output) {
                                         std::wstring::npos : end - begin);
     while (!serial.empty() && iswspace(serial.back())) serial.pop_back();
     if (!serial.empty()) SetText(g_serial, serial);
+}
+
+void UpdateModeStatus(const std::wstring& output) {
+    if (!g_modeLabel || !g_nextAction) return;
+    if (output.find(L"HPA state: enabled") != std::wstring::npos) {
+        SetText(g_modeLabel, L"CURRENT MODE: HPA CONCEALED");
+        SetText(g_nextAction,
+            L"The hidden range is protected. Open the normal disk in Explorer, or choose Open Hidden Vault to access concealed files.");
+        SetText(g_locationLabel,
+            L"FILES ARE HIDDEN IN THE HPA — final physical sectors are outside Windows' reported capacity and have no drive letter.");
+    } else if (output.find(L"HPA state: disabled") != std::wstring::npos ||
+               output.find(L"visible sectors. The temporary HPA is active") == std::wstring::npos &&
+               output.find(L"native capacity") != std::wstring::npos) {
+        SetText(g_modeLabel, L"CURRENT MODE: NATIVE CAPACITY EXPOSED");
+        SetText(g_nextAction,
+            L"Keep the physical disk offline. Read or edit the working vault, then use Save changes & return to normal disk.");
+        SetText(g_locationLabel,
+            L"HPA IS NOT ACTIVE — keep the disk offline. Raw tools can access the final sectors until you conceal them again.");
+    }
 }
 
 void PopulateVaultList(const std::wstring& output) {
@@ -557,6 +794,7 @@ void PopulateVaultList(const std::wstring& output) {
 
 void HandleCommand(HWND window, int id) {
     std::wstring disk, serial, size, image, vaultPath, newPath, local;
+    if (!g_busy && StartsNewConsoleRound(id) && g_output) SetText(g_output, L"");
     switch (id) {
         case ID_LIST_DISKS:
             RunHardware(window, {L"--list"}, L"List physical disks");
@@ -675,6 +913,12 @@ void HandleCommand(HWND window, int id) {
             if (Require(window, g_image, L"the vault image", image))
                 RunStore(window, {L"verify", image}, L"Verify vault integrity");
             break;
+        case ID_PREVIEW_TEXT:
+            if (Require(window, g_image, L"the vault image", image) &&
+                Require(window, g_vaultPath, L"the selected vault file", vaultPath))
+                RunStore(window, {L"show", image, vaultPath},
+                         L"View concealed text file " + vaultPath);
+            break;
         case ID_MKDIR:
             if (Require(window, g_image, L"the vault image", image) &&
                 Require(window, g_vaultPath, L"the vault path", vaultPath))
@@ -710,19 +954,41 @@ void HandleCommand(HWND window, int id) {
             break;
         case ID_HELP:
             MessageBoxW(window,
-                L"NORMAL DISK MODE\n"
-                L"The NTFS partition appears in File Explorer. The HPA vault is outside Windows' visible capacity.\n\n"
-                L"OPEN HIDDEN VAULT\n"
-                L"1. Takes the disk offline.\n"
-                L"2. Exposes native capacity.\n"
-                L"3. Reads the HPA into a local working vault.\n"
-                L"4. Verifies CRC and lists its files.\n\n"
-                L"SAVE CHANGES & RETURN\n"
-                L"1. Writes and verifies the working vault.\n"
-                L"2. Re-enables the HPA.\n"
-                L"3. Brings the NTFS partition online and opens File Explorer.\n\n"
-                L"Never initialize, format, or extend the unallocated HPA range. The current HPA is temporary and normally clears after a drive power cycle.",
+                L"WHERE THE FILES ARE\n"
+                L"While editing, files are inside the local .nth working copy shown at the top. After Check, write & hide, that complete image also occupies the final physical sectors of the SATA disk. ATA SET MAX removes those sectors from the capacity reported to Windows. The HPA has no drive letter.\n\n"
+                L"HOW TO SEE HIDDEN FILES\n"
+                L"Open the Hidden files tab and choose Open hidden vault. NothingThere takes the normal disk offline, exposes native capacity, recovers a new .nth working copy, verifies CRC, and lists its files. Select a file and choose View selected .txt to display verified content in the live console. Export copy creates a normal Windows file.\n\n"
+                L"HOW TO HIDE THEM AGAIN\n"
+                L"Choose Save changes & hide again. NothingThere writes and reads back every byte, enables the HPA, brings NTFS online, and opens File Explorer.\n\n"
+                L"HPA SIZE DOES NOT STACK\n"
+                L"A drive has one current visible-capacity boundary. Recreating a 64 MiB HPA replaces the 64 MiB boundary; it does not become 128 MiB. To hide 128 MiB, deliberately create and write one 128 MiB vault.\n\n"
+                L"WHAT WINDOWS SEES\n"
+                L"Only the separate visible NTFS partition and reduced disk capacity. Concealed names and contents do not appear in Explorer. The HPA is temporary and normally clears after drive power loss, so always run Test ATA after reconnecting.",
                 L"NothingThere guided workflow", MB_OK | MB_ICONINFORMATION);
+            break;
+        case ID_SETUP_HELP:
+            MessageBoxW(window,
+                L"PREPARE THE NORMAL WINDOWS VOLUME\n\n"
+                L"Do this only after Write vault and Conceal HPA both pass, and Test ATA reports HPA state: enabled.\n\n"
+                L"1. Bring the disk online.\n"
+                L"2. If the visible area is RAW, initialize it as MBR.\n"
+                L"3. Create an NTFS partition that ends at least 1 MiB before the HPA boundary.\n"
+                L"4. Never use Extend Volume on the remaining space.\n\n"
+                L"NothingThere does not silently format or resize disks because choosing the wrong disk would destroy data. See README.md for the guarded PowerShell procedure.",
+                L"First-time normal-volume preparation",
+                MB_OK | MB_ICONINFORMATION);
+            break;
+        case ID_PREPARE_HIDE:
+            if (RequireDiskNumber(window, disk) &&
+                Require(window, g_serial, L"the ATA serial (run Test ATA first)", serial) &&
+                Require(window, g_size, L"the hidden-area size", size) &&
+                Require(window, g_image, L"the populated working vault", image) &&
+                Confirm(window, L"Check, write and hide vault",
+                    L"NothingThere will run the read-only safety plan, take the selected disk offline, write and verify the complete vault image, then reduce the reported ATA capacity to conceal it.\n\nContinue?")) {
+                g_guided = {GuidedFlow::PrepareAndHide, 1, disk, serial, size, image};
+                RunStore(window, {L"verify", image},
+                         L"Setup step 1/5: verify the working vault");
+            }
             break;
         case ID_OPEN_HIDDEN:
             if (RequireDiskNumber(window, disk) &&
@@ -768,6 +1034,24 @@ void HandleCommand(HWND window, int id) {
                     L"This brings the Windows partition online and opens it in File Explorer. It does not create or conceal an HPA."))
                 RunAsync(window, OnlineAndOpenCommand(disk),
                          L"Bring PhysicalDrive" + disk + L" online and open File Explorer");
+            break;
+        case ID_VERIFY_AND_OPEN:
+            if (RequireDiskNumber(window, disk)) {
+                g_guided = {GuidedFlow::VerifyAndOpen, 1, disk, {}, {}, {}};
+                RunHardware(window, {L"--disk", disk},
+                            L"Normal-disk step 1/2: verify that the HPA is enabled");
+            }
+            break;
+        case ID_EXPOSE_EXISTING:
+            if (RequireDiskNumber(window, disk) &&
+                Require(window, g_serial, L"the ATA serial (run Test ATA first)", serial) &&
+                Confirm(window, L"Inspect and expose existing HPA",
+                    L"NothingThere will first confirm an active HPA with read-only ATA commands, take the disk offline, restore native capacity without erasing the final sectors, then verify that the HPA is disabled.\n\n"
+                    L"The disk will remain offline. Recover the vault or overwrite it before bringing the disk online. Continue?")) {
+                g_guided = {GuidedFlow::ExposeExisting, 1, disk, serial, {}, {}};
+                RunHardware(window, {L"--disk", disk},
+                            L"Expose step 1/4: inspect the current HPA state (read-only)");
+            }
             break;
         case ID_CLEAR_LOG:
             SetText(g_output, L"");
@@ -872,6 +1156,7 @@ void CreateInterface(HWND window) {
 }
 #endif
 
+#if 0 // Previous single-page layout retained as a short-term design reference.
 void CreateGuidedInterface(HWND window) {
     g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -1053,15 +1338,577 @@ void CreateGuidedInterface(HWND window) {
         L"Ready — verify the physical disk before continuing", SS_LEFT,
         22, 936, 1220, 24, ID_STATUS);
 }
+#endif
+
+#if 0 // Superseded by the task-focused interface below.
+void CreateTabbedInterface(HWND window) {
+    g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_titleFont = CreateFontW(-30, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_headingFont = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_BALLOON, CW_USEDEFAULT, CW_USEDEFAULT,
+        CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, g_instance, nullptr);
+    SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0, 440);
+
+    g_headerBrush = CreateSolidBrush(RGB(28, 55, 82));
+    AddControl(window, L"STATIC", L"", SS_OWNERDRAW, 0, 0, 1220, 68, ID_HEADER);
+    HWND title = AddControl(window, L"STATIC", L"NothingThere", SS_LEFT,
+                            24, 14, 310, 42);
+    SetWindowLongPtrW(title, GWLP_USERDATA, 2);
+    SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
+    HWND subtitle = AddControl(window, L"STATIC",
+        L"Normal Windows disk + concealed HPA vault",
+        SS_LEFT, 350, 25, 650, 25);
+    SetWindowLongPtrW(subtitle, GWLP_USERDATA, 2);
+    HWND help = AddButton(window, L"Help", 1082, 18, 105, ID_HELP);
+    AddTip(help, L"Explain both modes, the guided transitions, and the HPA safety rules.");
+
+    AddControl(window, L"BUTTON", L"Selected device and working vault", BS_GROUPBOX,
+               18, 78, 1180, 105);
+    AddControl(window, L"STATIC", L"Disk", SS_LEFT, 36, 108, 42, 20);
+    g_disk = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                        80, 104, 62, 27, ID_DISK, WS_EX_CLIENTEDGE);
+    AddControl(window, L"STATIC", L"ATA serial", SS_LEFT, 160, 108, 78, 20);
+    g_serial = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                          240, 104, 280, 27, ID_SERIAL, WS_EX_CLIENTEDGE);
+    AddControl(window, L"STATIC", L"Hidden MiB", SS_LEFT, 538, 108, 95, 20);
+    g_size = AddControl(window, L"EDIT", L"64", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                        640, 104, 70, 27, ID_SIZE, WS_EX_CLIENTEDGE);
+    HWND detect = AddButton(window, L"Detect disks", 725, 101, 140, ID_LIST_DISKS);
+    HWND test = AddButton(window, L"Test ATA", 875, 101, 130, ID_ATA_TEST);
+    AddControl(window, L"STATIC", L"Working vault", SS_LEFT, 36, 151, 112, 20);
+    g_image = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                         155, 147, 839, 27, ID_IMAGE, WS_EX_CLIENTEDGE);
+    HWND browseVault = AddButton(window, L"Browse…", 1006, 144, 170, ID_BROWSE_IMAGE);
+    AddTip(detect, L"List physical disks. Confirm the USB model and capacity before choosing a disk number.");
+    AddTip(test, L"Run read-only ATA checks and automatically fill the drive-reported ATA serial.");
+    AddTip(browseVault, L"Choose a local .nth working vault to edit or write into the HPA.");
+
+    g_tabs = AddControl(window, WC_TABCONTROLW, L"",
+        WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH,
+        18, 194, 1180, 610, ID_TABS, WS_EX_CONTROLPARENT);
+    SendMessageW(g_tabs, TCM_SETITEMSIZE, 0, MAKELPARAM(205, 34));
+    const std::array<const wchar_t*, 5> tabNames{
+        L"Home", L"First-time setup", L"Hidden vault", L"Normal disk", L"Advanced && evidence"};
+    for (int index = 0; index < static_cast<int>(tabNames.size()); ++index) {
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t*>(tabNames[static_cast<std::size_t>(index)]);
+        TabCtrl_InsertItem(g_tabs, index, &item);
+    }
+
+    RECT pageRect{10, 42, 1168, 598};
+    for (int index = 0; index < 5; ++index) {
+        HWND page = AddControl(g_tabs, L"STATIC", L"", SS_LEFT,
+            pageRect.left, pageRect.top, pageRect.right - pageRect.left,
+            pageRect.bottom - pageRect.top, 0, WS_EX_CONTROLPARENT);
+        SetWindowSubclass(page, PageSubclassProcedure,
+                          static_cast<UINT_PTR>(index + 1), 0);
+        g_pages.push_back(page);
+    }
+
+    // Home
+    HWND home = g_pages[0];
+    HWND homeHeading = AddControl(home, L"STATIC", L"What would you like to do?", SS_LEFT,
+                                  28, 22, 520, 30);
+    SendMessageW(homeHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(home, L"STATIC",
+        L"Use the large guided actions below for normal daily use. The app stops the sequence if any verification fails.",
+        SS_LEFT, 28, 58, 1020, 24);
+    AddControl(home, L"BUTTON", L"Use concealed files", BS_GROUPBOX,
+               28, 95, 520, 215);
+    AddControl(home, L"STATIC",
+        L"Temporarily take the Windows disk offline, expose the HPA, recover and verify the vault, then show its files inside NothingThere.",
+        SS_LEFT, 50, 130, 475, 76);
+    HWND openHidden = AddTallButton(home, L"OPEN HIDDEN VAULT", 50, 210, 475, ID_OPEN_HIDDEN);
+    AddControl(home, L"STATIC", L"Offline → expose → recover → verify → display",
+               SS_CENTER, 50, 266, 475, 22);
+    AddControl(home, L"BUTTON", L"Use the disk normally", BS_GROUPBOX,
+               575, 95, 520, 215);
+    AddControl(home, L"STATIC",
+        L"After the vault is concealed, bring the NTFS partition online and open the normal drive in File Explorer.",
+        SS_LEFT, 597, 130, 475, 62);
+    HWND normalDisk = AddTallButton(home, L"OPEN NORMAL DISK IN EXPLORER", 597, 205, 475, ID_SHOW_NORMAL);
+    AddControl(home, L"STATIC", L"Requires Test ATA to report HPA state: enabled",
+               SS_CENTER, 597, 260, 475, 22);
+    AddControl(home, L"BUTTON", L"Live guidance", BS_GROUPBOX,
+               28, 330, 1067, 150);
+    g_modeLabel = AddControl(home, L"STATIC", L"CURRENT MODE: RUN TEST ATA TO DETECT",
+                             SS_LEFT, 52, 365, 1000, 28);
+    SendMessageW(g_modeLabel, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    g_nextAction = AddControl(home, L"STATIC",
+        L"Start with Detect disks, enter the correct disk number, then click Test ATA. The ATA serial will be filled automatically.",
+        SS_LEFT, 52, 405, 1000, 55);
+    AddTip(openHidden, L"Guided five-step recovery: offline, expose, read HPA, verify CRC, list files.");
+    AddTip(normalDisk, L"Bring the prepared NTFS partition online and open its drive letter. This does not conceal an exposed HPA.");
+
+    // First-time setup
+    HWND setup = g_pages[1];
+    HWND setupHeading = AddControl(setup, L"STATIC", L"First-time setup checklist", SS_LEFT,
+                                   28, 20, 520, 30);
+    SendMessageW(setupHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(setup, L"STATIC",
+        L"Complete these in order on a disposable SATA test disk. Require PASS before moving to the next step.",
+        SS_LEFT, 28, 55, 1030, 24);
+    struct SetupRow { const wchar_t* number; const wchar_t* title; const wchar_t* detail; const wchar_t* button; int id; bool danger; };
+    const std::array<SetupRow, 7> rows{{
+        {L"1", L"Identify the physical disk", L"Match USB model, capacity, and serial. Never guess the disk number.", L"Detect disks", ID_LIST_DISKS, false},
+        {L"2", L"Verify ATA pass-through", L"ATA IDENTIFY and native-capacity queries must pass. The ATA serial is captured automatically.", L"Test ATA", ID_ATA_TEST, false},
+        {L"3", L"Create and fill a local vault", L"Create a .nth image, then use the Hidden vault tab to add files and verify CRC.", L"Create vault", ID_NEW_VAULT, false},
+        {L"4", L"Plan the hidden range", L"Read-only check of capacity, partition boundaries, MBR layout, and the safety gap.", L"Plan HPA", ID_PLAN, false},
+        {L"5", L"Protect raw access", L"Take Windows' filesystem stack offline before writing final disk sectors.", L"Take disk offline", ID_OFFLINE, false},
+        {L"6", L"Write and verify the vault", L"Write the complete image, flush it, and compare every byte read back from disk.", L"Write vault", ID_WRITE_IMAGE, true},
+        {L"7", L"Conceal and prepare normal use", L"Enable the HPA, verify reduced capacity, then prepare an MBR/NTFS visible partition.", L"Conceal HPA", ID_CREATE_HPA, true},
+    }};
+    int rowY = 88;
+    for (const auto& row : rows) {
+        HWND number = AddControl(setup, L"STATIC", row.number, SS_CENTER,
+                                 34, rowY + 5, 38, 30);
+        SendMessageW(number, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+        HWND rowTitle = AddControl(setup, L"STATIC", row.title, SS_LEFT,
+                                   85, rowY, 300, 24);
+        SendMessageW(rowTitle, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+        AddControl(setup, L"STATIC", row.detail, SS_LEFT,
+                   390, rowY + 2, 510, 42);
+        AddButton(setup, row.button, 925, rowY + 2, 190, row.id, row.danger);
+        rowY += 62;
+    }
+    HWND prepHelp = AddButton(setup, L"How to prepare the normal NTFS area", 820, 518, 295, ID_SETUP_HELP);
+    AddTip(prepHelp, L"Explain why formatting is not automated and how the visible NTFS partition must stop before the HPA boundary.");
+
+    // Hidden vault
+    HWND vault = g_pages[2];
+    HWND vaultHeading = AddControl(vault, L"STATIC", L"Hidden vault workspace", SS_LEFT,
+                                   28, 18, 420, 30);
+    SendMessageW(vaultHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(vault, L"STATIC",
+        L"Open the HPA into a verified working copy, edit files here, then save and reconceal before returning to Explorer.",
+        SS_LEFT, 28, 52, 1070, 24);
+    HWND openVault = AddTallButton(vault, L"OPEN HIDDEN VAULT", 28, 84, 300, ID_OPEN_HIDDEN);
+    HWND saveVault = AddTallButton(vault, L"SAVE CHANGES && RETURN TO NORMAL DISK",
+                                   342, 84, 420, ID_SAVE_AND_HIDE, true);
+    HWND verifyVault = AddTallButton(vault, L"VERIFY WORKING VAULT", 776, 84, 320, ID_VERIFY_VAULT);
+    AddControl(vault, L"STATIC", L"Vault path", SS_LEFT, 28, 157, 86, 20);
+    g_vaultPath = AddControl(vault, L"EDIT", L"",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 116, 153, 435, 27,
+        ID_VAULT_PATH, WS_EX_CLIENTEDGE);
+    AddControl(vault, L"STATIC", L"New path", SS_LEFT, 570, 157, 75, 20);
+    g_newPath = AddControl(vault, L"EDIT", L"",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 647, 153, 449, 27,
+        ID_NEW_PATH, WS_EX_CLIENTEDGE);
+    AddControl(vault, L"STATIC", L"Local file", SS_LEFT, 28, 195, 86, 20);
+    g_localFile = AddControl(vault, L"EDIT", L"",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 116, 191, 800, 27,
+        ID_LOCAL_FILE, WS_EX_CLIENTEDGE);
+    HWND browseLocal = AddButton(vault, L"Browse file…", 930, 188, 166, ID_BROWSE_LOCAL);
+    g_vaultList = AddControl(vault, WC_LISTVIEWW, L"",
+        WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+        28, 232, 780, 225, 0, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(g_vaultList,
+        LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW column{};
+    column.mask = LVCF_TEXT | LVCF_WIDTH;
+    column.pszText = const_cast<wchar_t*>(L"Path");
+    column.cx = 500;
+    ListView_InsertColumn(g_vaultList, 0, &column);
+    column.pszText = const_cast<wchar_t*>(L"Type");
+    column.cx = 95;
+    ListView_InsertColumn(g_vaultList, 1, &column);
+    column.pszText = const_cast<wchar_t*>(L"Bytes");
+    column.cx = 150;
+    ListView_InsertColumn(g_vaultList, 2, &column);
+    HWND createVault = AddButton(vault, L"Create new vault", 830, 232, 266, ID_NEW_VAULT);
+    HWND refresh = AddButton(vault, L"Refresh file list", 830, 272, 266, ID_LIST_VAULT);
+    HWND folder = AddButton(vault, L"Create folder", 830, 312, 266, ID_MKDIR);
+    HWND importFile = AddButton(vault, L"Import / replace file", 830, 352, 266, ID_IMPORT);
+    HWND exportFile = AddButton(vault, L"Export selected file", 830, 392, 266, ID_EXPORT);
+    HWND rename = AddButton(vault, L"Rename selected entry", 28, 474, 250, ID_RENAME);
+    HWND deleteEntry = AddButton(vault, L"Delete selected entry", 292, 474, 250, ID_DELETE, true);
+    AddTip(openVault, L"Take the disk offline, expose native capacity, recover the HPA, verify it, and show its files.");
+    AddTip(saveVault, L"Write and verify the working vault, enable the HPA, bring NTFS online, and open File Explorer.");
+    AddTip(verifyVault, L"Check duplicate superblocks, journal bounds, and CRC-32 for every live file.");
+    AddTip(browseLocal, L"Choose a normal Windows file to import into the working vault.");
+    AddTip(createVault, L"Create a blank .nth vault using Hidden MiB as its total image size.");
+    AddTip(refresh, L"List the current live files and directories in the selected working vault.");
+    AddTip(folder, L"Create the directory entered in Vault path.");
+    AddTip(importFile, L"Copy Local file into Vault path, replacing the live entry if it exists.");
+    AddTip(exportFile, L"Export Vault path to a normal Windows file for independent hash verification.");
+    AddTip(rename, L"Rename Vault path to New path.");
+    AddTip(deleteEntry, L"Remove an entry from the live namespace. Append-only sectors are not reclaimed in this prototype.");
+
+    // Normal disk
+    HWND normal = g_pages[3];
+    HWND normalHeading = AddControl(normal, L"STATIC", L"Normal Windows disk mode", SS_LEFT,
+                                    28, 22, 500, 30);
+    SendMessageW(normalHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(normal, L"STATIC",
+        L"In this mode, File Explorer sees only the NTFS partition. The configured final disk range remains outside the reported ATA capacity.",
+        SS_LEFT, 28, 60, 1060, 45);
+    AddControl(normal, L"BUTTON", L"Open the prepared visible disk", BS_GROUPBOX,
+               28, 125, 520, 190);
+    AddControl(normal, L"STATIC",
+        L"First run Test ATA. Continue only when it reports HPA state: enabled. The button brings the disk online and opens its assigned drive letter.",
+        SS_LEFT, 52, 165, 470, 68);
+    HWND showDisk = AddTallButton(normal, L"OPEN NORMAL DISK IN FILE EXPLORER",
+                                  52, 245, 470, ID_SHOW_NORMAL);
+    AddControl(normal, L"BUTTON", L"What Windows should show", BS_GROUPBOX,
+               575, 125, 520, 190);
+    AddControl(normal, L"STATIC",
+        L"• Capacity reduced by the reserved HPA size\n"
+        L"• Only ordinary visible NTFS files\n"
+        L"• A small amount used by NTFS metadata\n"
+        L"• Hidden vault files do not appear in Explorer",
+        SS_LEFT, 602, 165, 465, 115);
+    AddControl(normal, L"BUTTON", L"Safety rules", BS_GROUPBOX,
+               28, 338, 1067, 145);
+    AddControl(normal, L"STATIC",
+        L"Do not initialize, reformat, or extend into unallocated space. The current SET MAX HPA is temporary and normally clears after USB/drive power loss. After reconnecting, run Test ATA and reconceal before normal use.",
+        SS_LEFT, 52, 375, 1018, 62);
+    HWND normalTest = AddButton(normal, L"Test ATA state", 52, 438, 220, ID_ATA_TEST);
+    HWND takeOffline = AddButton(normal, L"Take disk offline", 285, 438, 220, ID_OFFLINE);
+    AddTip(showDisk, L"Bring the prepared NTFS volume online and open its drive letter in Explorer.");
+    AddTip(normalTest, L"Confirm current/native sectors and whether the HPA is enabled before mounting normally.");
+    AddTip(takeOffline, L"Safely remove the disk from normal Windows filesystem access before opening the hidden vault.");
+
+    // Advanced and evidence
+    HWND advanced = g_pages[4];
+    HWND advancedHeading = AddControl(advanced, L"STATIC", L"Advanced commands and audit evidence", SS_LEFT,
+                                      28, 18, 600, 30);
+    SendMessageW(advancedHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(advanced, L"STATIC",
+        L"Use individual commands for demonstrations, troubleshooting, or report evidence. Guided actions are safer for normal use.",
+        SS_LEFT, 28, 52, 1060, 24);
+    HWND plan = AddButton(advanced, L"Plan HPA", 28, 86, 125, ID_PLAN);
+    HWND offline = AddButton(advanced, L"Take offline", 163, 86, 135, ID_OFFLINE);
+    HWND online = AddButton(advanced, L"Bring online", 308, 86, 135, ID_ONLINE);
+    HWND write = AddButton(advanced, L"Write vault", 453, 86, 135, ID_WRITE_IMAGE, true);
+    HWND conceal = AddButton(advanced, L"Conceal HPA", 598, 86, 145, ID_CREATE_HPA, true);
+    HWND expose = AddButton(advanced, L"Expose native", 753, 86, 145, ID_RESTORE, true);
+    HWND read = AddButton(advanced, L"Read HPA", 908, 86, 120, ID_READ_IMAGE);
+    HWND destroy = AddButton(advanced, L"Zero / destroy", 1038, 86, 120, ID_DESTROY, true);
+    AddControl(advanced, L"STATIC",
+        L"Complete backend output (also appended to nothingthere-gui.log)",
+        SS_LEFT, 28, 135, 700, 22);
+    HWND clearOutput = AddButton(advanced, L"Clear output", 1008, 128, 150, ID_CLEAR_LOG);
+    g_output = AddControl(advanced, L"EDIT",
+        L"READY — Start on Home. Detect the disk and run Test ATA before changing anything.\r\n"
+        L"Every backend result and exit code will appear here.\r\n",
+        WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
+        28, 165, 1130, 355, ID_OUTPUT, WS_EX_CLIENTEDGE);
+    AddTip(plan, L"Read-only validation of disk type, capacity, MBR layout, partition boundary, and safety gap.");
+    AddTip(offline, L"Required before raw transfer or ATA capacity changes.");
+    AddTip(online, L"Bring the prepared Windows partition online; verify HPA state first.");
+    AddTip(write, L"Write, flush, and byte-for-byte verify the selected vault image in the final disk range.");
+    AddTip(conceal, L"Issue temporary ATA SET MAX and verify the reduced sector count through ATA IDENTIFY.");
+    AddTip(expose, L"Restore native ATA capacity so the final range can be read or updated.");
+    AddTip(read, L"Copy the exposed final range into a new .nth working image.");
+    AddTip(destroy, L"Permanently overwrite and verify the configured final range with zeroes.");
+    AddTip(clearOutput, L"Clear only the on-screen output. The audit log file is preserved.");
+
+    ShowTabPage(0);
+    g_status = AddControl(window, L"STATIC",
+        L"Ready — identify the disk and run Test ATA", SS_LEFT,
+        22, 818, 1160, 25, ID_STATUS);
+}
+#endif
+
+void CreateTaskInterface(HWND window) {
+    g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_titleFont = CreateFontW(-30, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_headingFont = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_BALLOON, CW_USEDEFAULT, CW_USEDEFAULT,
+        CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, g_instance, nullptr);
+    SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0, 460);
+
+    g_headerBrush = CreateSolidBrush(RGB(28, 55, 82));
+    AddControl(window, L"STATIC", L"", SS_OWNERDRAW, 0, 0, 1220, 68, ID_HEADER);
+    HWND title = AddControl(window, L"STATIC", L"NothingThere", SS_LEFT,
+                            24, 14, 310, 42);
+    SetWindowLongPtrW(title, GWLP_USERDATA, 2);
+    SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
+    HWND subtitle = AddControl(window, L"STATIC",
+        L"Hide files in a SATA drive's Host Protected Area",
+        SS_LEFT, 350, 25, 650, 25);
+    SetWindowLongPtrW(subtitle, GWLP_USERDATA, 2);
+    HWND help = AddButton(window, L"How it works", 1050, 18, 140, ID_HELP);
+
+    AddControl(window, L"BUTTON", L"Disposable test disk and vault settings", BS_GROUPBOX,
+               18, 78, 1180, 110);
+    AddControl(window, L"STATIC", L"Disk number", SS_LEFT, 36, 108, 92, 20);
+    g_disk = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                        130, 104, 58, 27, ID_DISK, WS_EX_CLIENTEDGE);
+    HWND detect = AddButton(window, L"1  Detect disks", 202, 101, 150, ID_LIST_DISKS);
+    HWND test = AddButton(window, L"2  Test ATA", 364, 101, 135, ID_ATA_TEST);
+    AddControl(window, L"STATIC", L"ATA serial (automatic)", SS_LEFT, 518, 108, 170, 20);
+    g_serial = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP |
+                          ES_READONLY, 690, 104, 305, 27, ID_SERIAL, WS_EX_CLIENTEDGE);
+    AddControl(window, L"STATIC", L"Hidden size", SS_LEFT, 1010, 108, 93, 20);
+    g_size = AddControl(window, L"EDIT", L"64", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                        1105, 104, 55, 27, ID_SIZE, WS_EX_CLIENTEDGE);
+    AddControl(window, L"STATIC", L"MiB", SS_LEFT, 1163, 108, 30, 20);
+
+    AddControl(window, L"STATIC", L"Local working copy (.nth; visible in Windows)",
+               SS_LEFT, 36, 151, 430, 20);
+    g_image = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                         470, 147, 525, 27, ID_IMAGE, WS_EX_CLIENTEDGE);
+    HWND browseVault = AddButton(window, L"Browse…", 1008, 144, 168, ID_BROWSE_IMAGE);
+    AddTip(detect, L"Lists physical disks. Match the reader name and capacity; never guess the disk number.");
+    AddTip(test, L"Sends read-only ATA IDENTIFY and native-capacity queries. A PASS fills the ATA serial field.");
+    AddTip(browseVault, L"Select the local .nth working copy used to edit or write the hidden vault.");
+    AddTip(help, L"Explains where concealed bytes live, how to open them, and what File Explorer can see.");
+
+    g_tabs = AddControl(window, WC_TABCONTROLW, L"",
+        WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH,
+        18, 198, 1180, 420, ID_TABS, WS_EX_CONTROLPARENT);
+    SendMessageW(g_tabs, TCM_SETITEMSIZE, 0, MAKELPARAM(255, 34));
+    const std::array<const wchar_t*, 4> tabNames{
+        L"1. Setup && hide", L"2. Hidden files", L"3. Normal disk", L"Evidence && recovery"};
+    for (int index = 0; index < static_cast<int>(tabNames.size()); ++index) {
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t*>(tabNames[static_cast<std::size_t>(index)]);
+        TabCtrl_InsertItem(g_tabs, index, &item);
+    }
+
+    RECT pageRect{10, 42, 1168, 407};
+    for (int index = 0; index < 4; ++index) {
+        HWND page = AddControl(g_tabs, L"STATIC", L"", SS_LEFT,
+            pageRect.left, pageRect.top, pageRect.right - pageRect.left,
+            pageRect.bottom - pageRect.top, 0, WS_EX_CONTROLPARENT);
+        SetWindowSubclass(page, PageSubclassProcedure,
+                          static_cast<UINT_PTR>(index + 1), 0);
+        g_pages.push_back(page);
+    }
+
+    // 1. Setup and hide — the complete first-use path is visible on one page.
+    HWND setup = g_pages[0];
+    HWND setupHeading = AddControl(setup, L"STATIC", L"Create and hide a vault", SS_LEFT,
+                                   25, 16, 500, 30);
+    SendMessageW(setupHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(setup, L"STATIC",
+        L"Complete the three cards from left to right. Watch the live console below; NothingThere stops immediately if a check fails.",
+        SS_LEFT, 25, 49, 1090, 24);
+
+    AddControl(setup, L"BUTTON", L"A. Identify the correct drive", BS_GROUPBOX,
+               25, 80, 345, 205);
+    AddControl(setup, L"STATIC",
+        L"Connect only the disposable SATA drive. Click Detect disks, enter its number above, then click Test ATA. Continue only after PASS.",
+        SS_LEFT, 45, 113, 305, 88);
+    AddButton(setup, L"Detect disks", 45, 220, 142, ID_LIST_DISKS);
+    AddButton(setup, L"Test ATA", 202, 220, 142, ID_ATA_TEST);
+
+    AddControl(setup, L"BUTTON", L"B. Put files into the working vault", BS_GROUPBOX,
+               390, 80, 360, 205);
+    AddControl(setup, L"STATIC",
+        L"Create a blank .nth file, then open Hidden files to import and preview content. At this point the files are only in the local working copy—not hidden yet.",
+        SS_LEFT, 410, 113, 320, 105);
+    AddButton(setup, L"Create blank vault", 410, 220, 320, ID_NEW_VAULT);
+
+    AddControl(setup, L"BUTTON", L"C. Verify, write and conceal", BS_GROUPBOX,
+               770, 80, 363, 205);
+    AddControl(setup, L"STATIC",
+        L"Runs the boundary plan, takes the disk offline, writes and reads back every byte, then enables the temporary HPA. Do this only after adding files.",
+        SS_LEFT, 790, 113, 323, 105);
+    AddTallButton(setup, L"CHECK, WRITE && HIDE VAULT", 790, 215, 323,
+                  ID_PREPARE_HIDE, true);
+
+    AddControl(setup, L"BUTTON", L"Where are my files right now?", BS_GROUPBOX,
+               25, 300, 1108, 70);
+    AddControl(setup, L"STATIC",
+        L"Before hiding: files are in the local .nth. After hiding: the same bytes are in the disk's final HPA sectors.",
+        SS_LEFT, 45, 330, 1065, 28);
+
+    // 2. Hidden files — file-manager actions and content preview are together.
+    HWND vault = g_pages[1];
+    HWND vaultHeading = AddControl(vault, L"STATIC", L"Files inside the concealed vault", SS_LEFT,
+                                   25, 15, 550, 30);
+    SendMessageW(vaultHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(vault, L"STATIC",
+        L"To read an existing HPA, choose Open hidden vault. The normal NTFS disk goes offline while a verified local .nth copy is recovered.",
+        SS_LEFT, 25, 48, 1090, 24);
+    AddTallButton(vault, L"OPEN HIDDEN VAULT", 25, 78, 300, ID_OPEN_HIDDEN);
+    AddTallButton(vault, L"SAVE CHANGES && HIDE AGAIN", 340, 78, 360,
+                  ID_SAVE_AND_HIDE, true);
+    AddTallButton(vault, L"VERIFY WORKING COPY", 715, 78, 300, ID_VERIFY_VAULT);
+
+    g_vaultList = AddControl(vault, WC_LISTVIEWW, L"",
+        WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+        25, 140, 650, 180, 0, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(g_vaultList,
+        LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW column{};
+    column.mask = LVCF_TEXT | LVCF_WIDTH;
+    column.pszText = const_cast<wchar_t*>(L"Hidden path");
+    column.cx = 395;
+    ListView_InsertColumn(g_vaultList, 0, &column);
+    column.pszText = const_cast<wchar_t*>(L"Type");
+    column.cx = 85;
+    ListView_InsertColumn(g_vaultList, 1, &column);
+    column.pszText = const_cast<wchar_t*>(L"Bytes");
+    column.cx = 135;
+    ListView_InsertColumn(g_vaultList, 2, &column);
+
+    AddControl(vault, L"STATIC", L"Hidden path", SS_LEFT, 695, 143, 95, 20);
+    g_vaultPath = AddControl(vault, L"EDIT", L"/documents/known.txt",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 139, 335, 27,
+        ID_VAULT_PATH, WS_EX_CLIENTEDGE);
+    AddControl(vault, L"STATIC", L"New path", SS_LEFT, 695, 178, 95, 20);
+    g_newPath = AddControl(vault, L"EDIT", L"/documents/renamed.txt",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 174, 335, 27,
+        ID_NEW_PATH, WS_EX_CLIENTEDGE);
+    AddControl(vault, L"STATIC", L"Source file", SS_LEFT, 695, 213, 95, 20);
+    g_localFile = AddControl(vault, L"EDIT", L"",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 209, 215, 27,
+        ID_LOCAL_FILE, WS_EX_CLIENTEDGE);
+    AddButton(vault, L"Browse…", 1017, 206, 110, ID_BROWSE_LOCAL);
+
+    AddButton(vault, L"Refresh list", 695, 247, 135, ID_LIST_VAULT);
+    AddButton(vault, L"View selected .txt", 840, 247, 287, ID_PREVIEW_TEXT);
+    AddButton(vault, L"Create folder", 695, 283, 135, ID_MKDIR);
+    AddButton(vault, L"Import / replace", 840, 283, 137, ID_IMPORT);
+    AddButton(vault, L"Export copy", 987, 283, 140, ID_EXPORT);
+    AddButton(vault, L"Rename", 25, 330, 150, ID_RENAME);
+    AddButton(vault, L"Delete", 185, 330, 150, ID_DELETE, true);
+    AddControl(vault, L"STATIC",
+        L"Select a FILE, then View .txt. Verified content appears below; Export copy creates a normal Windows file.",
+        SS_LEFT, 355, 332, 760, 24);
+
+    // 3. Normal disk — clearly states what ordinary users can and cannot see.
+    HWND normal = g_pages[2];
+    HWND normalHeading = AddControl(normal, L"STATIC", L"Use the drive normally in Windows", SS_LEFT,
+                                    25, 16, 560, 30);
+    SendMessageW(normalHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(normal, L"STATIC",
+        L"NothingThere first checks that ATA reports an active HPA. Only then will it bring the visible NTFS partition online and open File Explorer.",
+        SS_LEFT, 25, 50, 1090, 45);
+    AddTallButton(normal, L"VERIFY HPA && OPEN FILE EXPLORER", 25, 103, 520,
+                  ID_VERIFY_AND_OPEN);
+
+    AddControl(normal, L"BUTTON", L"What an ordinary Windows user sees", BS_GROUPBOX,
+               25, 175, 520, 170);
+    AddControl(normal, L"STATIC",
+        L"• One normal NTFS drive and its ordinary files\n"
+        L"• Capacity reduced by the configured HPA size\n"
+        L"• A small amount used by NTFS metadata\n"
+        L"• No vault drive letter and no hidden filenames",
+        SS_LEFT, 48, 210, 470, 112);
+
+    AddControl(normal, L"BUTTON", L"How to demonstrate that concealment worked", BS_GROUPBOX,
+               570, 103, 558, 242);
+    AddControl(normal, L"STATIC",
+        L"1. The console must report HPA state: enabled.\n"
+        L"2. Current sectors must be smaller than native sectors.\n"
+        L"3. File Explorer must show only the reduced NTFS capacity.\n"
+        L"4. Search Explorer: concealed filenames must not appear.\n"
+        L"5. Open Hidden vault: the same files must appear and pass CRC.\n\n"
+        L"The bytes still exist in final physical sectors; Windows cannot address them while SET MAX is active.",
+        SS_LEFT, 594, 138, 510, 185);
+
+    // Evidence and recovery — low-level controls remain available but secondary.
+    HWND advanced = g_pages[3];
+    HWND advancedHeading = AddControl(advanced, L"STATIC", L"Evidence and recovery controls", SS_LEFT,
+                                      25, 16, 550, 30);
+    SendMessageW(advancedHeading, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    AddControl(advanced, L"STATIC",
+        L"Inspect first. Exposing an HPA restores addressability without erasing its sectors. HPA sizes replace the current boundary—they do not stack.",
+        SS_LEFT, 25, 49, 1090, 42);
+
+    AddControl(advanced, L"BUTTON", L"1. Inspect current state (read-only)", BS_GROUPBOX,
+               25, 88, 1103, 68);
+    HWND inspect = AddButton(advanced, L"Inspect ATA / HPA", 45, 111, 190, ID_ATA_TEST);
+    HWND plan = AddButton(advanced, L"Plan new boundary", 250, 111, 190, ID_PLAN);
+    AddControl(advanced, L"STATIC",
+        L"Reports current/native sectors and HPA enabled/disabled. It does not change the disk.",
+        SS_LEFT, 470, 112, 630, 24);
+
+    AddControl(advanced, L"BUTTON", L"2. Safely expose an existing HPA", BS_GROUPBOX,
+               25, 163, 1103, 84);
+    HWND expose = AddTallButton(advanced, L"INSPECT && EXPOSE EXISTING HPA", 45, 190, 305,
+                                ID_EXPOSE_EXISTING, true);
+    AddControl(advanced, L"STATIC",
+        L"Confirms HPA enabled → takes disk offline → restores native capacity → verifies HPA disabled. Hidden sectors are not erased; the disk stays offline.",
+        SS_LEFT, 380, 187, 720, 48);
+
+    AddControl(advanced, L"BUTTON", L"3. Individual research controls", BS_GROUPBOX,
+               25, 254, 1103, 103);
+    AddButton(advanced, L"Take offline", 45, 279, 135, ID_OFFLINE);
+    AddButton(advanced, L"Bring online", 192, 279, 135, ID_ONLINE);
+    HWND write = AddButton(advanced, L"Write + verify", 339, 279, 145, ID_WRITE_IMAGE, true);
+    HWND conceal = AddButton(advanced, L"Conceal HPA", 496, 279, 135, ID_CREATE_HPA, true);
+    AddButton(advanced, L"Recover image", 643, 279, 145, ID_READ_IMAGE);
+    HWND destroy = AddButton(advanced, L"Zero / destroy", 800, 279, 135, ID_DESTROY, true);
+    HWND prepHelp = AddButton(advanced, L"NTFS help", 947, 279, 150, ID_SETUP_HELP);
+    AddButton(advanced, L"Clear live console", 45, 319, 180, ID_CLEAR_LOG);
+    AddControl(advanced, L"STATIC",
+        L"Danger: never initialize, format or extend the disk while native capacity is exposed.",
+        SS_LEFT, 250, 325, 820, 24);
+    AddTip(inspect, L"Read-only ATA IDENTIFY, native-capacity and DCO checks. Use this first.");
+    AddTip(plan, L"Read-only check of capacity, partition layout, hidden range, and 1 MiB safety gap.");
+    AddTip(write, L"Writes the selected .nth image, flushes it, and compares every byte read back from the disk.");
+    AddTip(conceal, L"Issues temporary ATA SET MAX and verifies reduced capacity through ATA IDENTIFY.");
+    AddTip(expose, L"Guided inspection and exposure. It keeps the disk offline and does not erase the final sectors.");
+    AddTip(destroy, L"Permanently zeroes and verifies the configured final range.");
+    AddTip(prepHelp, L"Explains how the visible NTFS partition is prepared after the HPA is active.");
+
+    ShowTabPage(0);
+
+    g_locationLabel = AddControl(window, L"STATIC",
+        L"FILE LOCATION: no vault loaded — create a working copy and add files before hiding.",
+        SS_LEFT, 24, 621, 1165, 22);
+
+    AddControl(window, L"BUTTON", L"Live console — current step, verification and file preview", BS_GROUPBOX,
+               18, 646, 1180, 252);
+    AddControl(window, L"STATIC",
+        L"Read the final verdict and exit code before continuing. PASS + exit code 0 means that step was verified.",
+        SS_LEFT, 36, 674, 1000, 20);
+    HWND clear = AddButton(window, L"Clear", 1070, 666, 105, ID_CLEAR_LOG);
+    g_output = AddControl(window, L"EDIT",
+        L"READY\r\n"
+        L"1. Click Detect disks and identify the disposable drive.\r\n"
+        L"2. Enter its disk number and click Test ATA.\r\n"
+        L"3. Follow the three cards in Setup & hide.\r\n",
+        WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
+        36, 700, 1140, 178, ID_OUTPUT, WS_EX_CLIENTEDGE);
+    AddTip(clear, L"Clears only this on-screen console. nothingthere-gui.log is preserved.");
+    g_status = AddControl(window, L"STATIC",
+        L"Ready — start with Detect disks", SS_LEFT,
+        22, 910, 1160, 25, ID_STATUS);
+}
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                                  LPARAM lParam) {
     switch (message) {
         case WM_CREATE:
-            CreateGuidedInterface(window);
+            CreateTaskInterface(window);
             return 0;
         case WM_DRAWITEM: {
             const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (draw && DrawActionButton(*draw)) return TRUE;
             if (draw && draw->CtlID == ID_HEADER) {
                 FillRect(draw->hDC, &draw->rcItem, g_headerBrush);
                 return TRUE;
@@ -1079,12 +1926,31 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             return DefWindowProcW(window, message, wParam, lParam);
         }
         case WM_COMMAND:
-            if (HIWORD(wParam) == BN_CLICKED)
+            if (LOWORD(wParam) == ID_IMAGE && HIWORD(wParam) == EN_CHANGE) {
+                if (g_vaultList) ListView_DeleteAllItems(g_vaultList);
+                if (g_vaultPath) SetText(g_vaultPath, L"");
+                if (g_newPath) SetText(g_newPath, L"");
+                if (g_localFile) SetText(g_localFile, L"");
+            } else if (HIWORD(wParam) == BN_CLICKED) {
                 HandleCommand(window, LOWORD(wParam));
+            }
             return 0;
         case WM_NOTIFY: {
             const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
-            if (notification && notification->hwndFrom == g_vaultList &&
+            if (notification && notification->hwndFrom == g_tabs &&
+                notification->code == TCN_SELCHANGE) {
+                const int selectedTab = TabCtrl_GetCurSel(g_tabs);
+                if (g_currentTab == 1 && selectedTab != 1) {
+                    SetText(g_output,
+                        L"Hidden-file preview cleared when you left the Hidden files tab.\r\n"
+                        L"The full command record remains in nothingthere-gui.log.\r\n");
+                    SetText(g_vaultPath, L"");
+                    SetText(g_newPath, L"");
+                    SetText(g_localFile, L"");
+                }
+                g_currentTab = selectedTab;
+                ShowTabPage(selectedTab);
+            } else if (notification && notification->hwndFrom == g_vaultList &&
                 (notification->code == NM_CLICK || notification->code == NM_DBLCLK)) {
                 const int selected = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
                 if (selected >= 0) {
@@ -1101,8 +1967,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 reinterpret_cast<TaskResult*>(lParam));
             const std::wstring output = Utf8ToWide(result->output);
             if (result->exitCode == 0) CaptureAtaSerial(output);
+            if (result->exitCode == 0) UpdateModeStatus(output);
             if (result->parseVaultList && result->exitCode == 0)
                 PopulateVaultList(output);
+            if (result->parseVaultList && result->exitCode != 0 && g_vaultList)
+                ListView_DeleteAllItems(g_vaultList);
+            if (result->exitCode == 0 &&
+                result->display.rfind(L"Create vault ", 0) == 0) {
+                SetText(g_locationLabel,
+                    L"FILE LOCATION: local working copy only — add and preview files; nothing has been written to the HPA yet.");
+            }
             AppendLog(output);
             const std::wstring conclusion = L"\r\n[exit code " +
                 std::to_wstring(result->exitCode) + L"]\r\n";
@@ -1110,12 +1984,29 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             WriteAuditLog(result->display + L"\r\n" + output + conclusion);
             SetBusy(false, result->exitCode == 0 ? L"Completed successfully" :
                                                    L"Operation failed — inspect output");
+            if (result->exitCode == 0 &&
+                result->display.find(L"View concealed text file") != std::wstring::npos) {
+                SetText(g_status,
+                    L"Text content displayed below — CRC-32 was verified before preview");
+            }
             if (result->exitCode != 0) {
                 ResetGuided();
-                MessageBoxW(window, L"The operation did not complete successfully. Inspect the output panel before continuing.",
-                            L"NothingThere", MB_OK | MB_ICONWARNING);
+                if (result->exitCode == 37 &&
+                    result->display.find(L"validate the HPA boundary") != std::wstring::npos) {
+                    SetText(g_status, L"Existing HPA detected — inspect and expose it before replacing the vault");
+                    SetText(g_locationLabel,
+                        L"EXISTING HPA DETECTED — use Evidence & recovery → Inspect and expose existing HPA; sizes do not stack.");
+                    MessageBoxW(window,
+                        L"The disk already has an active capacity restriction, so NothingThere refused to create another HPA on top of it.\n\n"
+                        L"Open Evidence & recovery and choose 'INSPECT && EXPOSE EXISTING HPA'. This does not erase the hidden sectors and keeps the disk offline. Then recover the old vault or return to Setup & hide to replace it.\n\n"
+                        L"HPA sizes do not stack: 64 MiB followed by 64 MiB is still one 64 MiB boundary, not 128 MiB.",
+                        L"Existing HPA detected", MB_OK | MB_ICONWARNING);
+                } else {
+                    MessageBoxW(window, L"The operation did not complete successfully. Inspect the output panel before continuing.",
+                                L"NothingThere", MB_OK | MB_ICONWARNING);
+                }
             } else if (g_guided.flow != GuidedFlow::None) {
-                ContinueGuided(window);
+                ContinueGuided(window, output);
             }
             return 0;
         }
@@ -1180,7 +2071,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
         0, windowClass.lpszClassName,
         L"NothingThere — Normal Disk + Hidden HPA Vault",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1310, 1010, nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
     ShowWindow(window, showCommand);
     UpdateWindow(window);
