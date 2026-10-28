@@ -1,5 +1,11 @@
+#include "physical_store.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -94,6 +100,12 @@ std::string WinError(DWORD error) {
     return message;
 }
 
+std::optional<PhysicalStoreTarget> g_physicalTarget;
+#ifdef NTH_STORE_TESTING
+struct TestRegion { std::string path; std::uint64_t base, count; };
+std::optional<TestRegion> g_testRegion;
+#endif
+
 class SectorImage {
 public:
     ~SectorImage() {
@@ -101,6 +113,40 @@ public:
     }
 
     bool Open(const std::string& path, bool create, std::uint64_t bytes = 0) {
+#ifdef NTH_STORE_TESTING
+        // File-backed region harness, compiled only into the test executable.
+        if (g_testRegion) {
+            handle_ = CreateFileA(g_testRegion->path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle_ == INVALID_HANDLE_VALUE) return false;
+            baseSector_ = g_testRegion->base;
+            sectors_ = g_testRegion->count;
+            physical_ = true;
+            LARGE_INTEGER length{};
+            return GetFileSizeEx(handle_, &length) &&
+                baseSector_ + sectors_ <= static_cast<std::uint64_t>(length.QuadPart) / 512 &&
+                (!create || bytes == sectors_ * 512);
+        }
+#endif
+        if (g_physicalTarget) {
+            handle_ = OpenVaultRegion(*g_physicalTarget, baseSector_, sectors_);
+            if (handle_ == INVALID_HANDLE_VALUE) return false;
+            physical_ = true;
+            ataData_ = true;
+            if (create) {
+                if (bytes != sectors_ * kSectorSize) return false;
+                // Never silently reinitialise an existing vault, including its backup.
+                for (std::uint64_t n = 0; n < 2; ++n) {
+                    std::array<std::uint8_t, kSectorSize> old{};
+                    if (!Read(n, old.data())) return false;
+                    if (std::memcmp(old.data(), "NTHFS1", 6) == 0) {
+                        std::cerr << "An HPA filesystem already exists. Open its files or explicitly erase it first.\n";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
         handle_ = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ, nullptr,
                               create ? CREATE_NEW : OPEN_EXISTING,
@@ -143,7 +189,7 @@ public:
         return Transfer(sector, const_cast<std::uint8_t*>(buffer), count, true);
     }
 
-    bool Flush() { return FlushFileBuffers(handle_) != FALSE; }
+    bool Flush() { return ataData_ ? AtaFlushCache(handle_) : FlushFileBuffers(handle_) != FALSE; }
 
 private:
     bool Transfer(std::uint64_t sector, std::uint8_t* buffer,
@@ -154,8 +200,21 @@ private:
         }
         const std::uint64_t bytes64 = static_cast<std::uint64_t>(count) * kSectorSize;
         if (bytes64 > std::numeric_limits<DWORD>::max()) return false;
+        if (ataData_) {
+            if (!AtaTransferSectors28(handle_, baseSector_ + sector, buffer, count, write)) return false;
+            if (write) {
+                if (!AtaFlushCache(handle_)) return false;
+                std::vector<std::uint8_t> check(static_cast<std::size_t>(bytes64));
+                if (!AtaTransferSectors28(handle_, baseSector_ + sector, check.data(), count, false) ||
+                    !std::equal(check.begin(), check.end(), buffer)) {
+                    std::cerr << "ATA HPA storage write read-back mismatch.\n";
+                    return false;
+                }
+            }
+            return true;
+        }
         LARGE_INTEGER offset{};
-        offset.QuadPart = static_cast<LONGLONG>(sector * kSectorSize);
+        offset.QuadPart = static_cast<LONGLONG>((baseSector_ + sector) * kSectorSize);
         if (!SetFilePointerEx(handle_, offset, nullptr, FILE_BEGIN)) return false;
         DWORD transferred = 0;
         const bool ok = write
@@ -166,11 +225,26 @@ private:
                       << " failed: " << WinError(GetLastError()) << "\n";
             return false;
         }
+        if (write && physical_) {
+            // Verify only touched sectors; normal file operations never copy the whole vault.
+            if (!FlushFileBuffers(handle_) || !SetFilePointerEx(handle_, offset, nullptr, FILE_BEGIN))
+                return false;
+            std::vector<std::uint8_t> check(static_cast<std::size_t>(bytes64));
+            DWORD read = 0;
+            if (!ReadFile(handle_, check.data(), static_cast<DWORD>(bytes64), &read, nullptr) ||
+                read != bytes64 || !std::equal(check.begin(), check.end(), buffer)) {
+                std::cerr << "Direct sector write read-back mismatch.\n";
+                return false;
+            }
+        }
         return true;
     }
 
     HANDLE handle_{INVALID_HANDLE_VALUE};
     std::uint64_t sectors_{};
+    std::uint64_t baseSector_{};
+    bool physical_{};
+    bool ataData_{};
 };
 
 std::optional<std::string> NormalizePath(std::string path, bool allowRoot = false) {
@@ -325,6 +399,45 @@ public:
         }
         std::cout << "Exported " << data.size() << " bytes from " << *path << "\n";
         return true;
+    }
+
+    bool ExportStream(HANDLE output) {
+        // A private, framed stream consumed by export_zip.ps1. The source stays
+        // exclusively open for the whole snapshot; no filesystem writes occur.
+        const auto write = [&](const void* data, std::size_t size) {
+            const auto* bytes = static_cast<const std::uint8_t*>(data);
+            while (size) {
+                const auto count = static_cast<DWORD>(std::min<std::size_t>(size, 65536));
+                DWORD written = 0;
+                if (!WriteFile(output, bytes, count, &written, nullptr) || written == 0) return false;
+                bytes += written;
+                size -= written;
+            }
+            return true;
+        };
+        const std::array<char, 8> magic{'N','T','H','Z','I','P','1','\0'};
+        const auto count = static_cast<std::uint64_t>(nodes_.size());
+        if (!write(magic.data(), magic.size()) || !write(&count, sizeof(count))) return false;
+        for (const auto& item : nodes_) {
+            const auto normalized = NormalizePath(item.first);
+            if (!normalized || *normalized != item.first) return BadPath();
+            std::vector<std::uint8_t> data;
+            if (!item.second.directory && !ReadNodeData(item.second, data, true)) {
+                std::cerr << "ZIP export stopped: file integrity check failed for " << item.first << "\n";
+                return false;
+            }
+            auto name = item.first.substr(1);
+            if (item.second.directory) name += '/';
+            const auto nameSize = static_cast<std::uint32_t>(name.size());
+            const std::uint32_t directory = item.second.directory ? 1 : 0;
+            const auto dataSize = static_cast<std::uint64_t>(data.size());
+            const auto timestamp = item.second.timestamp;
+            if (!write(&nameSize, sizeof(nameSize)) || !write(&directory, sizeof(directory)) ||
+                !write(&dataSize, sizeof(dataSize)) || !write(&timestamp, sizeof(timestamp)) ||
+                !write(name.data(), name.size()) || !write(data.data(), data.size())) return false;
+        }
+        const std::array<char, 8> done{'N','T','H','D','O','N','E','\0'};
+        return write(done.data(), done.size());
     }
 
     bool ShowText(const std::string& rawPath) {
@@ -628,8 +741,9 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere custom filesystem v0.2\n\n"
-              << "Usage:\n"
+    std::cout << "NothingThere custom filesystem v0.4\n\n"
+              << "Direct: --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
+              << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
               << "  " << executable << " mkdir IMAGE /PATH\n"
               << "  " << executable << " put IMAGE SOURCE_FILE /STORE/PATH\n"
@@ -643,12 +757,35 @@ void Usage(const char* executable) {
 
 } // namespace
 
+#ifndef NTH_STORE_TESTING
 int main(int argc, char** argv) {
+    std::vector<std::string> rewritten;
+    std::vector<char*> pointers;
+    if (argc >= 8 && std::string(argv[1]) == "--disk") {
+        try {
+            if (std::string(argv[3]) != "--size-mib" || std::string(argv[5]) != "--serial") return 1;
+            const std::string disk = argv[2], size = argv[4];
+            if (disk.empty() || size.empty() || disk.find_first_not_of("0123456789") != std::string::npos ||
+                size.find_first_not_of("0123456789") != std::string::npos) return 1;
+            const auto number = std::stoul(disk);
+            const auto mib = std::stoull(size);
+            if (number > 63 || mib == 0 || mib > 131071 || std::string(argv[6]).empty()) return 1;
+            g_physicalTarget = PhysicalStoreTarget{static_cast<unsigned>(number), mib, argv[6]};
+            rewritten = {argv[0], argv[7], "physical HPA storage"};
+            for (int i = 8; i < argc; ++i) rewritten.emplace_back(argv[i]);
+            if (rewritten[1] == "create") rewritten.push_back(size);
+            for (auto& value : rewritten) pointers.push_back(value.data());
+            argc = static_cast<int>(pointers.size());
+            argv = pointers.data();
+        } catch (...) { std::cerr << "Invalid direct-access target.\n"; return 1; }
+    }
     if (argc < 3) {
         Usage(argv[0]);
         return 1;
     }
     const std::string command = argv[1];
+    // ATA diagnostics use cout too. Keep them out of the binary export pipe.
+    if (command == "export-stream") std::cout.rdbuf(std::cerr.rdbuf());
     Store store;
     if (command == "create" && argc == 4) {
         try {
@@ -662,6 +799,8 @@ int main(int argc, char** argv) {
         }
     }
     if (!store.Open(argv[2])) return 2;
+    if (command == "export-stream" && argc == 3)
+        return store.ExportStream(GetStdHandle(STD_OUTPUT_HANDLE)) ? 0 : 3;
     if (command == "mkdir" && argc == 4) return store.Mkdir(argv[3]) ? 0 : 3;
     if (command == "put" && argc == 5) return store.Put(argv[3], argv[4]) ? 0 : 3;
     if (command == "get" && argc == 5) return store.Get(argv[3], argv[4]) ? 0 : 3;
@@ -676,3 +815,4 @@ int main(int argc, char** argv) {
     Usage(argv[0]);
     return 1;
 }
+#endif

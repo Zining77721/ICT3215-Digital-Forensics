@@ -1,155 +1,189 @@
-# NothingThere v0.2 hardware verification protocol
+# v0.4 persistent HPA hardware acceptance checklist
 
-Use only the disposable drive. Disconnect unrelated removable drives where
-practical. Save the complete console transcript and screenshots as project
-evidence.
+Status: the new code builds and has software tests. The direct physical path,
+real NTFS resizing and end-to-end GUI workflow require this separate acceptance
+run. Do not present mocked tests as hardware evidence.
 
-## 1. Record the identity baseline
+Use the disposable project SATA drive and compatible USB adapter. Close the old
+app. Launch `NothingThereApp-v0.4.exe` as Administrator. Keep the runtime
+files and generated hpa-state receipts together. Save logs, screenshots and hashes.
 
-Run from Administrator PowerShell:
+## Baseline
 
-```powershell
-Set-Location 'E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\ata-reader-test'
-.\nothingthere.exe --list
-Get-Disk | Format-Table Number,FriendlyName,SerialNumber,BusType,Size,IsOffline
-.\nothingthere.exe --disk 2
-```
+- Record disk number, ATA model/serial, Windows UniqueId, logical sector size,
+  native/current sector counts, partition style, offset/size, and NTFS health.
+- For the resize test use one healthy, unencrypted primary NTFS data partition
+  occupying most of an MBR disk. Keep known ordinary files on it and record
+  their SHA-256 hashes. Store the baseline outside the test drive.
+- Record actual shrinkable size from Plan / shrink check. Reject unsupported
+  layouts or a Windows/ATA capacity disagreement before proceeding.
 
-Record all three identities separately:
+## Automatic preparation and direct CRUD
 
-- Windows disk number;
-- USB bridge name/serial from `--list` and `Get-Disk`; and
-- SATA drive model/serial returned by ATA IDENTIFY.
+1. Choose a vault larger than the existing end gap, within the reported shrink
+   limit. Record the target NTFS size. Confirm planning made no changes.
+2. Prepare HPA storage. Require successful shrink verification, backend
+   boundary verification and direct filesystem initialisation.
+3. Check the normal volume is offline. Require partition end <= vault start
+   minus 1 MiB and the configured vault length exactly matches HPA size.
+4. Import a known text file from the host. Preview, export, replace, rename,
+   create/delete directories and verify CRCs. Compare export SHA-256 against
+   the original after every relevant round trip.
+5. Confirm no new `.nth` working file was created. Confirm the current audit log
+   has operation results but no text preview contents.
+6. Close & conceal HPA. Require an accepted persistent SET MAX and a receipt
+   matching ATA serial, Windows identity, native size and hidden size.
+   Require ATA current < native by the exact configured
+   sector count, successful driver/Windows capacity refresh, and Windows disk
+   size equal to ATA visible bytes before and after NTFS goes online. Require
+   an available fresh SCSI capacity response to match too. Then confirm ordinary-file hashes match
+   the baseline. The hidden filesystem has no normal drive letter. If Windows
+   retains native capacity, require exactly one automatic cycle of the selected
+   USB port, successful re-identification and verified reduced capacity before
+   resuming. If unsupported, require Reconnect required and offline state;
+   disconnect drive power, reconnect, re-detect its number and retry Close without
+   another non-volatile command. Reconnection must retain the reduced ATA boundary.
+7. Change HPA size to 64 (or clear it), then Open the 150 MiB vault. Require
+   automatic detection of 150, successful verification/export and a disabled size
+   field throughout editing. Close & conceal HPA must preserve the 150 MiB boundary and
+   unlock the field only after success; an incomplete Close must keep it locked.
+   Close and reopen the application between complete hide/open cycles to check
+   persistence. Repeat with a temporarily exposed vault and its matching receipt.
+8. With the vault closed, disconnect drive power and reconnect. Test ATA must
+   still report the exact reduced capacity, and Windows/SCSI must agree. Record
+   both results; an accepted command alone is not power-cycle evidence.
+9. Open after that reconnect. Native ATA capacity must be temporary and NTFS must
+   remain offline. Import/export/verify through SAT even if SCSI stays smaller;
+   compare hashes. Close again without another persistent command. Repeat twice.
+10. On disposable data only, power-cycle while idle in an open edit session.
+    The saved smaller boundary must return; open and verify file integrity again.
 
-Expected SSK evidence is a successful ATA IDENTIFY, a credible legacy READ
-NATIVE MAX result, and HPA/DCO query results. Stop if the selected identity is
-not the disposable device.
+## Existing volatile vault migration
 
-## 2. Verify the custom filesystem without hardware
+Keep the existing vault size and files. In v0.5.2 Open then Close, or use Conceal
+HPA with the same size. Require filesystem verification and a persistent command,
+not merely an already-active ATA boundary. No formatting or new filesystem creation
+may occur. Complete the power-cycle and hash checks above.
 
-```powershell
-.\build.ps1
-.\tests\test_store.ps1
-```
+## Reconcealment during an open editing session
 
-This checks creation, directory creation, import, list, export, rename, delete,
-re-open persistence, live-file CRC-32, SHA-256 import/export equality, and
-detection of an intentionally modified data sector.
+Use only the disposable drive, with all operations idle. Open HPA files and
+confirm the source list. Power-cycle the drive without closing the app, recheck
+its number, and attempt a file operation. Require refusal before the file command
+starts, current/native sector diagnostics when the HPA has returned, a cleared
+list and explicit reopen state. The ATA serial and size stay pinned. Correct the
+number if necessary, Open HPA files again, and verify the existing tree/hashes
+before retrying the intended operation. No automatic import/rename/delete retry
+or storage recreation is permitted. Repeat the guard-refusal check for ZIP export.
 
-## 3. Prove the proposed HPA boundary is safe
+## Export all as ZIP
 
-```powershell
-.\nothingthere.exe --plan-hpa --disk 2 --size-mib 64
-```
+With a disposable HPA editing session open, import nested folders, an empty
+folder, empty/text/binary files and a filename containing spaces. Replace one
+file and delete another. Select Export all as ZIP with no row selected. Require
+ZIP EXPORT PASS, preserved folder structure and empty folders, and SHA-256 matches
+for every current exported file. Confirm old versions and deleted entries are
+absent. A repetitive text file should compress. Compare the source listing and
+verify it afterwards; NTFS must remain offline and the editing session open.
+Inspect the destination for an orphaned .partial file or extracted working folder.
+Close/conceal and reopen, then repeat the hash comparison. Software coverage does
+not replace this physical-drive acceptance check.
 
-Require `PLAN VERDICT: READY`. Record the native sector count, planned visible
-sector count and hidden LBA range. Do not continue on GPT, an unreadable layout,
-an existing HPA, a partition overlap, or any inconsistent capacity result.
+## Destruction and automatic extension
 
-## 4. Test the hidden-range data path before changing capacity
+1. Record the existing partition offset/size. Destroy & reclaim with the exact
+   original vault size. Require explicit zero verification and an accepted
+   non-volatile native-capacity command before extension, even if ATA is already
+   temporarily exposed. A second non-volatile command can be rejected within one
+   power cycle: require offline/no extension, then power-cycle and retry Destroy.
+2. Require HPA disabled, current == native, and the NTFS partition extended to
+   Windows' supported maximum while preserving its starting offset.
+3. Confirm ordinary-file hashes and NTFS health still match. Minor alignment
+   slack can remain; success is the verified Windows SizeMax, not a rounded UI
+   label showing precisely zero unallocated bytes.
+4. A subsequent attempt to open the destroyed vault must reject its metadata.
+5. Power-cycle again and require ATA/Windows native capacity to remain restored.
 
-Take the disk offline, create a known store, and save hashes:
+## Refusal and interruption evidence
 
-```powershell
-Set-Disk -Number 2 -IsOffline $true
-.\nothingthere-store.exe create .\vault.nth 64
-.\nothingthere-store.exe mkdir .\vault.nth /documents
-.\nothingthere-store.exe put .\vault.nth C:\Evidence\known.txt /documents/known.txt
-.\nothingthere-store.exe verify .\vault.nth
-$originalImageHash = (Get-FileHash -Algorithm SHA256 .\vault.nth).Hash
-```
+Record refusals for insufficient shrinkable space, incorrect serial, incorrect
+active HPA size, GPT/multiple partitions, encrypted or system volumes. Never
+select a system disk for a changing test; exercise those cases in the mocks.
 
-Write and verify it against the disk:
+Controlled interruption tests are still outstanding and must use disposable
+data. Assess loss of the process or USB connection during shrink, journal/data
+write, metadata commit, concealment, zeroing and extension. These operations
+are not promised to roll back. Record what survives and the actual recovery steps.
 
-```powershell
-.\nothingthere.exe --write-hpa-image --disk 2 --image .\vault.nth --serial SZHYP015100802G0134
-```
+After a failure, inspect `operation-N.json` and `nothingthere-gui.log`.
+Re-identify the device; disk numbers can change. If the old vault should still
+exist, use Open HPA files with automatic size detection and require verification
+before continuing. If zeroing succeeded but extension failed, keep the disk
+offline until its layout is reviewed. Do not recreate or resize a surviving
+vault merely to clear an error.
 
-The command must report that write, flush and byte-for-byte read-back passed.
-Before an HPA exists, independently export the same range to a new filename and
-compare the whole-image SHA-256 values:
+Persistent concealment is expected to return after drive power loss, including
+when a temporary edit session was open. A process crash without a drive reset
+can still leave exposure active. There is no automatic startup recovery.
 
-```powershell
-.\nothingthere.exe --read-hpa-image --disk 2 --image .\baseline-readback.nth --size-mib 64 --serial SZHYP015100802G0134
-$readbackHash = (Get-FileHash -Algorithm SHA256 .\baseline-readback.nth).Hash
-$originalImageHash
-$readbackHash
-```
+## Capacity mismatch regression
 
-The two hashes must be identical, and `nothingthere-store verify` must pass on
-the read-back image.
+With a 150 MiB vault on the recorded drive, require approximately 55.75 GiB
+in the disk's total capacity, not 55.90 GiB plus approximately 151 MiB unallocated.
+Use Disk Management Refresh if only that application's displayed view is stale.
+After an accepted persistent setting and a reconnect-required result, reconnect
+drive power and retry verification; do not recreate a surviving vault.
 
-## 5. Test concealment
+If the USB adapter still returns native size through SCSI, or Windows does not
+refresh, require a capacity mismatch diagnostic and the disk left offline.
+Explorer must not open and the GUI must not claim complete concealment. Retrying
+Close & conceal HPA must work with an already-configured active HPA; Open HPA files must
+temporarily restore native ATA capacity and access files through SAT even when SCSI
+retains the smaller size. If SCSI still reports the wrong size after power reconnection,
+record the adapter as unsupported. Software mocks exercise these paths;
+the actual adapter behavior still needs an acceptance run.
 
-```powershell
-.\nothingthere.exe --create-hpa --disk 2 --size-mib 64 --serial SZHYP015100802G0134
-.\nothingthere.exe --disk 2
-```
+## Automatic USB cycle acceptance (v0.5.2)
 
-Require:
+The user has confirmed persistent concealment after manual power reconnection
+and ordinary Open/edit/Close without reconnection in v0.5.0. Automatic cycling
+is a separate hardware behaviour: the recorded Destroy run accepted a cycle on
+hub port 5 but still required actual power loss before SCSI capacity became native.
 
-- the SET MAX command is accepted;
-- post-command ATA IDENTIFY reports the planned visible count;
-- current sectors are smaller than native sectors; and
-- the difference is exactly 131072 sectors for a 64 MiB image on a 512-byte
-  sector drive.
+1. Run Test ATA as Administrator and record the read-only USB mapping result.
+   It must identify the selected storage adapter and a single port, without
+   resetting it. A missing mapping must retain the manual fallback.
+2. On the disposable acceptance drive, first Close after creation must attempt
+   automatic cycling only if the persistent command succeeded and ordinary
+   capacity verification reports a mismatch. Require at most one cycle.
+3. Check other USB peripherals remain connected. The app must never target a
+   hub or controller or reset a composite/multi-LUN adapter.
+4. Record the returned disk number, Windows UniqueId, ATA serial, native and
+   current counts, SCSI capacity and Windows size. A changed number must appear
+   in the GUI and be used by every remaining command; do not trust the old slot.
+5. Require correct reduced ATA/Windows capacity before online. Verify normal
+   file hashes, then Open/export/verify the existing vault again. No recreation,
+   formatting or second persistent SET MAX may occur during automatic recovery.
+6. During verified destruction, require permanent native restoration before
+   any automatic cycle; require native size verification before NTFS extension.
+7. A rejected persistent command, failed mapping/cycle, wrong returned serial,
+   duplicate identity, unexpected boundary or timeout must stop without a reset
+   loop or automatic SET MAX retry. Mapping failure and residual size mismatch
+   must retain the manual reconnect path. Exercise wrong devices in mocks only.
 
-Windows may cache the old `Get-Disk` size until the USB device is rescanned.
-ATA IDENTIFY is the command-level verification. A power cycle normally removes
-this temporary HPA, so re-run `--disk 2` after any unplug/restart.
+## Physical reconnect auto-resume and checkpoint acceptance (v0.5.2)
 
-## 6. Test exposure and file recovery
-
-```powershell
-.\nothingthere.exe --restore-native --disk 2 --serial SZHYP015100802G0134
-.\nothingthere.exe --read-hpa-image --disk 2 --image .\after-hpa.nth --size-mib 64 --serial SZHYP015100802G0134
-.\nothingthere-store.exe verify .\after-hpa.nth
-.\nothingthere-store.exe get .\after-hpa.nth /documents/known.txt .\known-recovered.txt
-Get-FileHash -Algorithm SHA256 C:\Evidence\known.txt
-Get-FileHash -Algorithm SHA256 .\known-recovered.txt
-```
-
-Require restoration to the native sector count, a valid store CRC result and
-matching source/recovered SHA-256 hashes.
-
-## 7. Test modification and reconcealment
-
-Modify the exported store, verify it, write it back and reconceal:
-
-```powershell
-.\nothingthere-store.exe put .\after-hpa.nth C:\Evidence\second.txt /documents/second.txt
-.\nothingthere-store.exe verify .\after-hpa.nth
-.\nothingthere.exe --write-hpa-image --disk 2 --image .\after-hpa.nth --serial SZHYP015100802G0134
-.\nothingthere.exe --create-hpa --disk 2 --size-mib 64 --serial SZHYP015100802G0134
-```
-
-Repeat Step 6 and confirm both files. This establishes persistence across two
-conceal/expose cycles.
-
-## 8. Test verified destruction
-
-```powershell
-.\nothingthere.exe --restore-native --disk 2 --serial SZHYP015100802G0134
-.\nothingthere.exe --destroy-hpa --disk 2 --size-mib 64 --serial SZHYP015100802G0134
-```
-
-Require the byte-for-byte zero read-back verdict. Exporting the region after
-this operation should no longer open as a NothingThere filesystem. Native
-capacity remains exposed.
-
-## What the evidence proves
-
-Together, these results demonstrate:
-
-- actual named ATA commands passed through SAT and the SSK USB bridge;
-- the reported capacity changed and was independently read back through ATA
-  IDENTIFY;
-- a structured filesystem image occupied the exact sectors later concealed by
-  the HPA;
-- imported bytes survived conceal/expose cycles unchanged; and
-- the entire selected hidden range was overwritten and verified during
-  destruction.
-
-They do not prove permanent HPA behaviour, support for a different reader or
-drive, GPT safety, resistance to specialised forensic detection, or secure
-removal of working copies created on the Windows filesystem.
+1. During Destroy, reproduce the accepted-but-ineffective port cycle. Require a
+   visible reconnect prompt while the operation is still running. Reconnect drive
+   power within 60 seconds, leave the app open, and require automatic continuation
+   without a second button click, erase or persistent capacity command.
+2. Require ATA serial/Windows identity checks and a corrected disk number if it
+   changed. Require native ATA/SCSI/Windows capacity plus a fresh read-only check
+   of every erased byte before NTFS extension. Compare normal-file hashes again.
+3. Let the wait expire on disposable test data. Require a paused state and a
+   matching Native/ReclaimMiB receipt. After reconnection, retry Destroy with the
+   original size: it must verify-only and extend, without rewriting the range.
+4. Simulate changed erased data, wrong size, identity, boundary and partition
+   overlap in mocks only. No resume may erase those changed bytes or extend NTFS.
+5. Successful extension must clear ReclaimMiB. A failed extension or timed-out wait
+   must retain it. Check that old receipts without the field remain readable.

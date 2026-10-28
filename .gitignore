@@ -1,0 +1,6 @@
+ata-reader-test/tests/bin/
+ata-reader-test/*.obj
+ata-reader-test/*.res
+ata-reader-test/operation-*.json
+ata-reader-test/hpa-state-*.json
+ata-reader-test/hpa-state-*.json.*.tmp

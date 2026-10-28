@@ -1,0 +1,340 @@
+NTFS partition 1: current 64423460864, supported minimum 1073741824, planned 63885541376 bytes.
+PLAN VERDICT: READY - requested space exists or NTFS can shrink sufficiently. No disk changes made.
+NTFS partition 1: current 64423460864, supported minimum 1073741824, planned 63885541376 bytes.
+PASS
+PASS
+NTFS partition 1: current 53687091200, supported minimum 1073741824, planned 53687091200 bytes.
+PASS
+PASS
+NTFS partition 1: current 64423460864, supported minimum 1073741824, planned 63885541376 bytes.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+PASS
+PASS
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+PASS
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 512
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 150
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 150
+PASS
+PASS
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.85 GiB (64267223040 bytes).
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+The saved persistent boundary is already active; verifying Windows capacity without another non-volatile command.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 512
+PASS
+PASS
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 512
+PASS
+PASS
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 512
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+PASS
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+Automatic USB cycle could not confirm success: USB port cycle unsupported
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+Resuming pending reclamation. No second erase or persistent capacity change will be performed.
+NTH_VAULT_DESTROYED
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+PASS
+The recorded closed boundary is missing. Persistence has not survived or was changed externally; a persistent command is required again.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+NTH_VAULT_SIZE_MIB 512
+PASS
+PASS
+NTH_VAULT_DESTROYED
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+Automatic USB cycle could not confirm success: USB port cycle unsupported
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+The saved persistent boundary is already active; verifying Windows capacity without another non-volatile command.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Capacity refresh requires adapter re-enumeration: Windows capacity mismatch: expected 63887638528 bytes; Windows reports 64424509440. Concealment is not verified. Keep the disk offline.
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+Automatic USB cycle could not confirm success: USB port cycle unsupported
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_DISK_NUMBER 4
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+Reconnected drive verified: ATA, adapter and Windows capacity agree.
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_DISK_NUMBER 5
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+Reconnected drive verified: ATA, adapter and Windows capacity agree.
+PASS
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_DISK_NUMBER 1
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+Waiting for the selected USB disk to become queryable again.
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.
+PASS
+PASS
+NTH_VAULT_DESTROYED
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_DISK_NUMBER 1
+NTH_WAIT_RECONNECT
+Disconnect drive power and reconnect it now. Waiting up to 60 seconds; the same operation will resume automatically after identity/capacity verification. Do not press Destroy again.
+NTH_DISK_NUMBER 1
+NTH_DISK_NUMBER 6
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+Reconnected drive verified: ATA, adapter and Windows capacity agree.
+Physical reconnect verified; resuming the current operation automatically.
+PASS
+PASS
+PASS
+NTH_VAULT_DESTROYED
+PASS
+NTH_RECLAIM_PENDING
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+Automatic USB cycle could not confirm success: USB port cycle unsupported
+NTH_WAIT_RECONNECT
+Disconnect drive power and reconnect it now. Waiting up to 60 seconds; the same operation will resume automatically after identity/capacity verification. Do not press Destroy again.
+NTH_DISK_NUMBER 1
+NTH_RECONNECT_REQUIRED
+The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate the vault or extend NTFS manually.
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+Resuming pending reclamation. No second erase or persistent capacity change will be performed.
+NTH_VAULT_DESTROYED
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+Vault zeroing succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.
+PASS
+Resuming pending reclamation. No second erase or persistent capacity change will be performed.
+NTH_VAULT_DESTROYED
+NTH_RECLAIM_PENDING
+PASS
+Windows capacity verified: 60.00 GiB (64424509440 bytes).
+PASS
+PASS
+PASS
+Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.
+NTH_PERSISTENT_CONFIGURED
+Capacity refresh requires adapter re-enumeration: USB adapter SCSI capacity differs from ATA
+Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.
+PASS
+NTH_DISK_NUMBER 1
+NTH_WAIT_RECONNECT
+Disconnect drive power and reconnect it now. Waiting up to 60 seconds; the same operation will resume automatically after identity/capacity verification. Do not press Destroy again.
+NTH_DISK_NUMBER 1
+NTH_DISK_NUMBER 6
+PASS
+Windows capacity verified: 59.50 GiB (63887638528 bytes).
+Reconnected drive verified: ATA, adapter and Windows capacity agree.
+Physical reconnect verified; resuming the current operation automatically.
+ALL WORKFLOW TESTS PASSED - automatic vault size detection, persistent lifecycle, USB cycle, reconnect auto-resume, checkpoints, resize and failures

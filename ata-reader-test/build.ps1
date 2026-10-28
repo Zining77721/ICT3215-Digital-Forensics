@@ -1,3 +1,8 @@
+param(
+    [string]$OutputDirectory = $PSScriptRoot,
+    [switch]$IncludeTests,
+    [string]$TestOutputDirectory = (Join-Path $PSScriptRoot 'tests\bin')
+)
 $ErrorActionPreference = 'Stop'
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -15,18 +20,56 @@ if (-not (Test-Path -LiteralPath $vcvars)) {
     throw "vcvars64.bat was not found under $installation"
 }
 
+$OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
+New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 Push-Location $PSScriptRoot
 try {
-    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /W4 ata_reader_test.cpp /Fe:nothingthere.exe && cl /nologo /utf-8 /std:c++17 /EHsc /W4 nothingthere_store.cpp /Fe:nothingthere-store.exe && cl /nologo /utf-8 /std:c++17 /EHsc /W4 nothingthere_gui.cpp nothingthere.res /Fe:NothingThereApp-v0.3.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars
+    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.4.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $OutputDirectory
     & cmd.exe /d /c $build
     if ($LASTEXITCODE -ne 0) {
         throw "C++ build failed with exit code $LASTEXITCODE."
+    }
+    if ($IncludeTests) {
+        $TestOutputDirectory = [System.IO.Path]::GetFullPath($TestOutputDirectory)
+        New-Item -ItemType Directory -Path $TestOutputDirectory -Force | Out-Null
+        $testBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_direct_store.cpp /Fe:"{1}\test_direct_store.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $testBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Direct-region test build failed.' }
+        Remove-Item -LiteralPath '.\test_direct_store.obj' -ErrorAction SilentlyContinue
+        $inputBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 tests\test_numeric_edit.cpp /Fe:"{1}\test_numeric_edit.exe" /link user32.lib comctl32.lib' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $inputBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Numeric input test build failed.' }
+        Remove-Item -LiteralPath '.\test_numeric_edit.obj' -ErrorAction SilentlyContinue
+        $sessionBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_gui_vault_session.cpp /Fe:"{1}\test_gui_vault_session.exe" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $sessionBuild
+        if ($LASTEXITCODE -ne 0) { throw 'GUI vault session test build failed.' }
+        Remove-Item -LiteralPath '.\test_gui_vault_session.obj' -ErrorAction SilentlyContinue
+        $physicalBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_physical_session.cpp /Fe:"{1}\test_physical_session.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $physicalBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Physical session guard test build failed.' }
+        Remove-Item -LiteralPath '.\test_physical_session.obj' -ErrorAction SilentlyContinue
+        $ataBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_ata_transport.cpp /Fe:"{1}\test_ata_transport.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $ataBuild
+        if ($LASTEXITCODE -ne 0) { throw 'ATA transport test build failed.' }
+        Remove-Item -LiteralPath '.\test_ata_transport.obj' -ErrorAction SilentlyContinue
+        $usbBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_usb_cycle.cpp /Fe:"{1}\test_usb_cycle.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $usbBuild
+        if ($LASTEXITCODE -ne 0) { throw 'USB cycle test build failed.' }
+        Remove-Item -LiteralPath '.\test_usb_cycle.obj' -ErrorAction SilentlyContinue
+        $zeroBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_zero_verify.cpp /Fe:"{1}\test_zero_verify.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $zeroBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Zero verification test build failed.' }
+        Remove-Item -LiteralPath '.\test_zero_verify.obj' -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath '.\ata_reader_test.obj' -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath '.\nothingthere_store.obj' -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath '.\nothingthere_gui.obj' -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath '.\nothingthere.res' -ErrorAction SilentlyContinue
-    Write-Host 'Build complete: NothingThereApp-v0.3.exe, nothingthere.exe and nothingthere-store.exe'
+    if ($OutputDirectory.TrimEnd('\') -ne $PSScriptRoot.TrimEnd('\')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'disk_workflow.ps1') -Destination $OutputDirectory -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'export_zip.ps1') -Destination $OutputDirectory -Force
+    }
+    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.4.exe"
 }
 finally {
     Pop-Location

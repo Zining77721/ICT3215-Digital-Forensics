@@ -1,311 +1,341 @@
-# NothingThere v0.3 — guided Windows HPA vault prototype
+# NothingThere v0.4 - persistent HPA storage
 
-NothingThere v0.3 combines the verified Windows ATA pass-through path with a
-temporary HPA lifecycle, a sector-based custom filesystem, raw HPA image
-transfer, integrity verification, and verified destruction.
+This build replaces volatile concealment with a saved non-volatile HPA boundary,
+temporary ATA exposure for editing, and explicit permanent removal during destruction.
+Existing NTHFS1 vaults remain compatible. The append-only filesystem and basic
+file-management features are retained.
 
-## Run the Windows GUI
+## Build and launch
 
-Launch:
+From this directory in PowerShell:
 
 ```powershell
-Set-Location 'E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\ata-reader-test'
-.\NothingThereApp-v0.3.exe
+.\build.ps1 -IncludeTests
+.\tests\run_tests.ps1
+.\NothingThereApp-v0.4.exe
 ```
 
-Windows requests Administrator permission because physical-disk commands need
-elevation. The GUI is arranged around four tasks, not a long technical
-checklist:
+The build needs Visual Studio C++ tools and the Windows SDK. It produces a
+self-contained C++ runtime build in this directory; keep `NothingThereApp-v0.4.exe`,
+`nothingthere.exe`, `nothingthere-store.exe`, `disk_workflow.ps1` and `export_zip.ps1` together.
+The current application launcher is `NothingThereApp-v0.4.exe`; obsolete builds are removed.
+Sources are in `src/`, while compiled tests go in `tests/bin/`. Screenshots,
+saved test results and archived logs are under the repository's `Test Evidence/`.
+Generated `hpa-state-*.json` receipts stay alongside the application.
+The GUI requires Administrator access. Resizing requires Windows Storage
+PowerShell and the BitLocker WMI provider used to reject encrypted volumes.
+The child Windows PowerShell process uses `RemoteSigned` for the bundled local
+script only; no saved machine/user execution policy is changed. Group Policy
+restrictions still apply.
 
-- **Setup & hide** identifies the disposable drive, creates the local working
-  vault, checks the boundary, writes and verifies the image, and activates the
-  HPA through one guided action.
-- **Hidden files** opens the hidden vault for editing, lists its contents, shows
-  CRC-verified `.txt` content in the application, imports/exports files, and
-  saves the changes back into the HPA.
-- **Normal disk** verifies that ATA reports an enabled HPA before bringing the
-  reduced-capacity NTFS disk online and opening it in File Explorer.
-- **Evidence & recovery** retains individual low-level commands for controlled
-  demonstrations, recovery and destruction.
+## Supported first-use workflow
 
-The **FILE LOCATION** banner always states whether the files are in a visible
-local `.nth` working copy or in the physical drive's final HPA sectors. The
-**Live console** remains visible on every tab and shows the current instruction,
-command result, verification verdict, exit code and text-file preview.
+Use a disposable USB-connected SATA drive supported by the existing ATA path.
+Hardware limits remain: 512-byte logical sectors, native capacity at most
+128 GiB, HPA capability and credible legacy ATA capacity queries.
+Automatic resizing supports a single healthy, unencrypted, non-active primary
+NTFS partition on an MBR disk. GPT, dynamic, multi-partition, boot/system and
+encrypted layouts are refused. RAW disks can hold a vault, but this build does
+not create or format a normal Windows volume on them.
 
-The everyday lifecycle is:
+1. **Detect disks**, enter the physical disk number, then **Test ATA**. Check
+   the model, capacity and serial; the ATA serial fills automatically.
+2. Enter **HPA size** in whole MiB. Under **Disk Tools**, select
+   **Plan / shrink check**. It queries Windows' minimum supported NTFS size
+   and reports the proposed size. Planning requires the disk online with
+   native capacity exposed; it never resizes the partition. HPA size accepts
+   digits only, including pasted input. Empty/zero/out-of-range values are
+   still rejected by the workflow before any disk changes.
+3. On **HPA Storage**, select **Prepare HPA storage** and confirm the changes. The app
+   shrinks NTFS and its partition only if necessary, preserving a 1 MiB gap.
+   It verifies the size, takes the drive offline, rechecks the boundary and
+   initialises NTHFS1 directly in the final sectors. It refuses to reinitialise
+   an existing NTHFS1 vault.
+4. Under **HPA Storage**, import, preview, export, rename or delete. Source
+   files should be on the computer because the external normal volume is
+   offline. Successful edits are written immediately; there is no unsaved copy.
+   The file list refreshes automatically after creation, import/replacement,
+   folder creation, rename and deletion; there is no Refresh button.
+   **Export copy** exports the selected file. **Export all as ZIP** asks for a
+   destination and exports all current files and directories, including empty
+   directories and empty files, into one compressed archive with the same folder
+   structure. It needs no selected row and keeps the HPA editing session open.
+5. Select **Close & conceal HPA**. The app
+   verifies the filesystem, saves a persistent HPA, refreshes the disk driver
+   and Windows disk cache, then compares ATA, fresh USB/SCSI capacity (when
+   supported), and Windows' physical disk size. NTFS is brought online only
+   after agreement, with another check after the online transition.
+   If capacity remains stale, the app attempts one targeted USB port cycle and
+   resumes verification automatically. If that fails, the GUI immediately displays
+   **Reconnect drive power now** and waits up to 60 seconds. Disconnect and reconnect
+   drive power while leaving the app running; it re-identifies the device and
+   finishes automatically. If the wait expires, re-detect its number and retry.
+   Leave the original size and serial unchanged.
+6. Later, **Open HPA files** detects the size from the active ATA HPA boundary,
+   verifies the filesystem and fills **HPA size** automatically. The field stays
+   locked through editing and any incomplete Close; it unlocks after successful
+   **Close & conceal HPA**. Its prior value can be blank or different. No local `.nth`
+   is created or required. If native capacity is already exposed, Open uses the
+   matching saved vault receipt and still verifies the filesystem. Without either
+   an active boundary or a matching receipt, it refuses to guess a size.
 
-1. Create a working vault, then add files on **Hidden files**.
-2. Return to **Setup & hide** and choose **Check, write & hide vault**.
-3. Use **Verify HPA & open File Explorer**. Explorer sees only the reduced
-   normal NTFS capacity and cannot browse the custom filesystem in the HPA.
-4. To inspect concealed data, choose **Open hidden vault**, select a file, and
-   choose **View selected .txt**. To create an ordinary Windows copy, use
-   **Export copy**.
-5. Choose **Save changes & hide again** before returning to normal-disk mode.
+For a 512 MiB request on a full-size D: partition, preparation calculates a
+smaller NTFS size leaving at least 513 MiB at the end, subject to Windows'
+actual shrink limit. Unmovable data can prevent a request even when Explorer
+reports enough free bytes. The app reports that refusal.
 
-Start with **Detect disks**, enter the confirmed physical-disk number, and run
-**Test ATA**. A successful test automatically copies the drive-reported ATA
-serial into the safety field. Run **Plan HPA** before enabling any first-time
-changing operation. Selecting a row in the vault file list copies its path into
-the Vault path field. Hover over a button for an explanation or use the Help
-button for the complete mode transition.
+## Interrupted editing sessions
 
-The intended finished layout is an MBR/NTFS partition ending at least 1 MiB
-before the HPA boundary. In normal mode, File Explorer reports the reduced
-capacity: for example, a nominal 60 GB disk with a 1 GB HPA exposes roughly
-59 GB to Windows. A freshly formatted volume will not show exactly zero bytes
-used because NTFS metadata consumes some visible space. The concealed custom
-filesystem is not mountable by Explorer; it is displayed inside NothingThere.
+If a drive resets/reconnects or another application conceals it during editing,
+the saved power-on HPA boundary can be active again. File access then refuses
+before its command starts. The app ends the stale editing session, clears its
+file list and allows Open HPA files again. It retains the original ATA serial
+and size; Detect disks can help correct a changed disk number. Reopen and retry
+the requested file operation. Do not prepare/recreate storage to clear this error.
+No file operation is automatically repeated after a refusal. Close & conceal HPA
+is also available to verify concealment; a verified reopen or close clears the
+stale-session state. Refusal messages distinguish a capacity mismatch from an
+unavailable native maximum, unsupported drive, identity change or invalid layout.
 
-This is destructive research software for a disposable SATA test drive. It is
-not ready for important data. The HPA implementation is deliberately limited
-to the tested legacy 28-bit command family and uses a temporary setting that is
-normally cleared by a drive power cycle.
+## Exporting all HPA files
 
-## Components
+With HPA files open, select **Export all as ZIP**, choose a destination on an
+available normal volume and wait for **ZIP EXPORT PASS**. The archive contains
+the live filesystem tree, without an extra enclosing folder, deleted files or
+superseded journal versions. File contents are CRC-32 checked before inclusion;
+timestamps are retained within ZIP's supported date range. Existing single-file
+export remains available.
 
-- `NothingThereApp-v0.3.exe`: native Windows graphical interface. It runs operations
-  in a background worker so the window remains responsive and retains the
-  backend safety checks and exact confirmations.
-- `assets/nothingthere-icon.png` and `assets/nothingthere.ico`: generated source
-  artwork and the multi-resolution Windows application icon embedded at build
-  time through `nothingthere.rc`.
-- `nothingthere.exe`: disk inventory, ATA/HPA diagnostics, read-only planning,
-  temporary HPA creation/restoration, raw HPA-image transfer and zeroing.
-- `nothingthere-store.exe`: the custom filesystem stored inside an image of the
-  HPA region. It supports directories, import/export, replacement, rename,
-  deletion, listing, timestamps, bounds checking, duplicate superblocks and
-  CRC-32 verification.
-- `tests/test_store.ps1`: repeatable positive, persistence, SHA-256 round-trip,
-  CRUD and deliberate-corruption tests.
+The native backend holds the source exclusively and reads it without filesystem
+writes. A framed binary pipe feeds Windows PowerShell and .NET ZipArchive using
+Deflate compression. No extracted working folder is created. Only a temporary
+compressed archive is staged beside the destination, then published after the
+backend and archive close successfully. A failed export removes that staging
+archive and preserves an existing destination. Files are read one at a time using
+the same in-memory integrity-checking path as single-file export. The archive is
+a normal ZIP copy and does not include HPA concealment settings or raw journal data.
 
-The custom filesystem is append-only in this version. Deletion removes a file
-from the live namespace but does not reclaim its earlier sectors yet.
+For an existing image in a software test/recovery session:
 
-## What an `.nth` file is
+```powershell
+.\export_zip.ps1 -ImagePath .\example.nth -OutputPath .\contents.zip
+```
 
-`.nth` is the project-specific **NothingThere vault image** format. It is not a
-Windows filesystem and Windows does not mount it. `nothingthere-store.exe
-create IMAGE SIZE_MIB` creates a fixed-size, 512-byte-sector-aligned image and
-writes two versioned superblocks. File and directory changes are appended as
-journal records containing normalized paths, timestamps, sizes and CRC-32
-integrity values. Imported file bytes follow their records in the image.
+## Persistent lifecycle and migration
 
-The extension is only a name identifying this format; the validation comes
-from the internal `NTHFS1` magic/version, duplicate superblocks, bounds checks
-and CRC-32 values. The complete image is written byte-for-byte into the final
-disk sectors and then hidden by ATA SET MAX.
+The first Close sends SET MAX ADDRESS with the persistence bit set. An active
+legacy HPA is not assumed persistent: the app temporarily exposes it, verifies the
+existing filesystem, and explicitly configures persistent concealment. No new
+vault creation or formatting is needed. Open detects the active hidden size.
 
-### NTHFS1 layout and file storage
+An `hpa-state-<serial hash>.json` receipt records the drive's ATA serial,
+Windows identity, native size, hidden size, accepted persistent mode and whether
+this app temporarily exposed it. Receipts are atomically replaced and must stay
+with this app directory. They do not contain file data and are not evidence
+that firmware will honor the command after power loss. If a receipt is missing,
+the app requires a persistent command again; if it mismatches identity it refuses.
+Keep other tools from changing HPA settings behind these receipts. A missing
+closed boundary is diagnosed and never silently treated as persistent.
 
-NTHFS1 is a project-specific, minimal append-only filesystem image. It uses
-established filesystem patterns, but its exact on-disk layout is defined by
-this project and is not compatible with NTFS, FAT, ext4 or an archive format.
+Opening uses a volatile native-capacity override, preserving the saved smaller
+power-on boundary. It keeps NTFS offline and uses bounded ATA/SAT sector reads,
+writes, FLUSH CACHE and read-back verification. It can therefore edit the vault
+even if the bridge's SCSI capacity remains at its smaller startup value.
+Closing a known exposed session reapplies the smaller active boundary without
+rewriting the non-volatile setting. Drives may reject additional non-volatile
+changes within a power cycle; failures never fall back to a volatile-only result.
+
+The persistent boundary is expected to return on power loss even if the drive
+was temporarily open. Verify this on the project hardware. No automatic process
+crash recovery is added: a crash without a drive reset may leave it exposed.
+
+ATA behaviour: [T13 ATA/ATAPI draft, HPA and SET MAX](https://www.seagate.com/support/disc/manuals/ata/d1153r17.pdf),
+[temporary exposure of an established HPA](https://atola.com/products/insight/manual/lifting-hpa-dco.html).
+
+## Automatic USB refresh (introduced in v0.5.1)
+
+After a persistent command is accepted, Close and Destroy first try the ordinary
+driver/cache refresh. A capacity mismatch now triggers one automatic
+[USB hub port-cycle request](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/usbioctl/ni-usbioctl-ioctl_usb_hub_cycle_port).
+It targets only the port of the selected storage adapter; no hub or host-controller
+reset is sent. The native helper requires a non-system offline USB drive, matching
+ATA serial and expected active capacity. It maps the physical disk interface to
+its PnP storage ancestor, checks for exactly one descendant disk, and finds the
+hub port by its exact driver registry key. Composite devices, hubs, multi-LUN
+adapters and ambiguous mappings are refused. Open disk handles are released
+before the cycle. No drivers are installed, removed, disabled or replaced.
+
+The workflow waits for the drive to return, matching Windows identity and ATA
+serial rather than trusting the old disk number. It updates the number shown in
+the GUI, takes the verified returned drive offline if needed, then compares ATA,
+SCSI and Windows capacity again. Only agreement permits bringing NTFS online or
+extending it after destruction. A returned wrong ATA boundary is never repaired
+by automatically reissuing SET MAX. At most one cycle is attempted per workflow.
+
+This is used only for stale capacity after an accepted persistent Close/removal;
+routine editing needs no port cycle. A rejected persistent command does not
+qualify. If mapping/cycling fails, the disk does not return, or capacity remains
+wrong, the existing manual power-disconnection/reconnection guidance remains.
+The host hub, adapter firmware and driver must support this request; software
+tests and a successful mapping do not establish physical cycle success.
+
+Test ATA prints whether a safe port mapping is available, without cycling it.
+The CLI `--usb-cycle-info --disk N --serial SERIAL --expected-bytes BYTES` is
+also read-only. `--cycle-usb` with the same arguments additionally requires exact
+`CYCLE USB PHYSICALDRIVEN` confirmation; normal GUI workflows supply it after
+their own persistent-state/offline checks. Both queries need Administrator access.
+
+## Windows capacity verification
+
+A successful ATA SET MAX alone no longer counts as complete concealment.
+Close & conceal HPA uses a guarded workflow to refresh drive-size information and disk
+properties without unplugging or resetting the device, then refreshes the
+Windows Storage cache. Both the disk-driver length and Get-Disk Size must match
+ATA visible capacity. A fresh SCSI READ CAPACITY query also detects an adapter
+that still reports native capacity; IOCTL_STORAGE_READ_CAPACITY alone would
+only return information cached at initialisation.
+
+For the recorded 150 MiB vault on the 60 GB test disk, Windows should report
+116,924,208 sectors * 512 = 59,865,194,496 bytes (about 55.75 GiB), rather than
+its native 60,022,480,896 bytes (55.90 GiB). Only the small safety/alignment gap
+should remain unallocated. If Disk Management itself has a stale display after
+a successful capacity check, use its Refresh action.
+
+## Reconnect and reclamation resume (v0.5.2)
+
+On the recorded SSK/JMicron 152D:576B adapter, Windows accepted the USB port
+cycle during destruction, but SCSI capacity remained smaller until an actual
+power disconnection/reconnection. Port-cycle acceptance alone is not a capacity
+refresh success. No further hardware-only workaround is claimed.
+
+The GUI now passes `-WaitForReconnect` for Close and Destroy. After automatic
+refresh fails with a capacity mismatch, it displays a live reconnect instruction,
+beeps once and waits up to 60 seconds. Leave the app open and physically reconnect
+the drive: the same workflow re-identifies it by Windows identity and ATA serial,
+corrects a changed disk number and resumes when capacity verifies. There is no
+second Destroy click during this wait. CLI workflows opt in with the same switch;
+without it they stop and retain the explicit reconnect/retry behaviour.
+
+After verified erasure and accepted permanent native restoration, the Native
+receipt stores `ReclaimMiB` until extension completes. If waiting expires, a
+future Destroy with that original size resumes reclamation without another erase
+or persistent SET MAX. It runs `--verify-zero-hpa`, which reads every selected
+byte and makes no writes. Wrong identity/size, a returned HPA, overlapping
+partitions or any changed/nonzero byte prevents extension. A fresh zero check
+also gates extension after a reconnect within the original operation. Successful
+extension clears the pending checkpoint. Old receipts without this field remain
+readable, but cannot prove a prior erase for the no-rewrite resume path.
+
+Native stderr is captured into the diagnostic result so polling does not print
+the same capacity error repeatedly. The first failure remains visible. The live
+reconnect banner is sent while the child process is still running; after a
+timeout the GUI explicitly reports paused reclamation rather than still waiting.
+
+## Capacity mismatch fallback
+
+If a persistent command was accepted but capacity views disagree, the workflow
+attempts the automatic USB refresh described above. If it cannot verify success,
+it leaves the verified device offline and reports **Reconnect required**. Disconnect
+drive power, reconnect, re-detect the number and retry the same operation.
+An already-configured, active boundary is verified without another SET MAX.
+No firmware flash or broad hub/controller reset is performed. If the app
+was restarted, select the drive and original size, then use **Conceal HPA** in
+Disk Tools, or Open and Close the vault. An adapter that still reports
+the wrong capacity after a reconnect remains unsupported; no success is claimed.
+
+The backend exposes `--refresh-capacity --disk N --serial SERIAL` for offline
+refresh/verification, and Test ATA now prints Windows and SCSI capacity too.
+The ordinary Bring online recovery control uses the same capacity checks.
+Opening uses ATA capacity and bounded SAT I/O while offline. Destruction refreshes
+and verifies Windows native capacity only after permanent removal. Physical
+adapter acceptance is still required.
+
+Refresh mechanisms: [IOCTL_DISK_UPDATE_DRIVE_SIZE](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ni-ntdddisk-ioctl_disk_update_drive_size),
+[IOCTL_DISK_UPDATE_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_update_properties),
+and [Update-Disk](https://learn.microsoft.com/en-us/powershell/module/storage/update-disk).
+
+## Destroy and reclaim
+
+**Disk Tools -> Destroy & reclaim** is one confirmed workflow:
+
+1. Match the active HPA size when one exists; verify identity and take the disk offline.
+2. Expose and verify native capacity.
+3. Write explicit zeros across the selected final range, flush, and read back
+   every byte to verify zeroing.
+4. Explicitly remove the saved HPA with a non-volatile native-capacity command,
+   even if temporary exposure already makes native capacity visible. If the
+   drive rejects another persistent change, power-cycle and retry destruction;
+   no extension occurs. An adapter retaining the smaller size can similarly
+   require physical reconnection after successful persistent removal; the GUI
+   waits and resumes automatically, or retains a checkpoint on timeout.
+5. Only after zeroing, persistent removal and Windows capacity verification,
+   bring the disk online and use Windows'
+   maximum supported partition size to extend the existing NTFS volume.
+6. Verify the partition's new offset/size. A RAW disk has no NTFS to extend;
+   its native capacity is simply available.
+
+A failed wipe never triggers extension. If extension fails after zeroing, the
+console says erasure succeeded but reclamation failed. Where identity can still
+be verified, failures leave the disk offline. A successful shrink is not
+rolled back after a later failure. `operation-N.json` records workflow stages;
+it is diagnostic data, not an automatic recovery instruction.
+
+## Direct storage and remaining limits
+
+Each file operation exclusively opens the offline disk, rechecks the ATA serial,
+native capacity and partition boundary, and maps filesystem-relative sectors
+into the bounded final range. Writes are flushed and read back. Normal file
+operations do not transfer the entire vault. Double superblocks and the append
+journal are retained.
+
+- Concealment requests persistence; editing uses temporary exposure. Confirm
+  power-cycle survival and capacity reporting on the actual drive and adapter.
+  Do not extend NTFS into a surviving vault.
+- Automatic crash/restart reconcealment and rollback are not implemented.
+  An interruption can leave capacity exposed or an operation incomplete.
+- Deleted/replaced file sectors are not reclaimed. There is no new compactor,
+  integrated editor, encryption or timestamp display.
+- Text preview remains limited to 1 MiB. Imports/exports can leave normal files
+  on the host; old `.nth` files and logs remain. New text previews are excluded
+  from the audit log, but paths and operation metadata are logged.
+- Resizing uses [Get-PartitionSupportedSize](https://learn.microsoft.com/en-us/powershell/module/storage/get-partitionsupportedsize)
+  and [Resize-Partition](https://learn.microsoft.com/en-us/powershell/module/storage/resize-partition),
+  which resizes the partition and underlying filesystem. No raw NTFS relocation
+  or formatting is attempted.
+
+## Direct-only interface and CLI
+
+The GUI contains HPA Storage and Disk Tools. HPA storage preparation lives
+on HPA Storage alongside opening, editing and closing. The top status reports whether a direct HPA editing session is open. Closing and concealing also
+brings the normal NTFS volume online; there is no separate Normal disk tab.
+Local-image selection, creation, writing and recovery controls are removed from
+the GUI. The source-file Browse button and per-file Import/Export remain.
+
+Image commands remain available in the CLI for software tests and explicit
+recovery work. Direct mode locks the target fields until the vault is closed.
+
+Existing image commands remain unchanged. Direct commands use:
 
 ```text
-512-byte sector 0     primary NTHFS1 superblock
-512-byte sector 1     backup NTHFS1 superblock
-sector 2 onward       append-only NTHREC1 journal records
-                      followed by each record's sector-aligned data
-remaining sectors     unused capacity reserved for later records
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL create
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL list
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL verify
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL mkdir /documents
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL put SOURCE /documents/file.txt
+nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL get /documents/file.txt OUTPUT
 ```
 
-Each superblock records the format version, sector size, total sectors, next
-free sector, next sequence number and a CRC-32. Updates write and flush the
-backup copy before the primary copy. On opening an image, the implementation
-chooses the newest valid copy and rejects incorrect magic, version, CRC or
-bounds.
+Direct commands require a prepared offline disk with native capacity exposed.
+They never automatically shrink or expose it. The GUI orchestrates those
+steps through `disk_workflow.ps1`. The low-level `--destroy-hpa` command only
+zeroes; use the GUI workflow for automatic exposure and extension.
 
-Each journal record contains an operation type (`Put`, `Mkdir`, `Delete` or
-`Rename`), a monotonically increasing sequence number, timestamp, path, data
-length, data CRC-32 and header CRC-32. A `Put` record is followed by the file's
-original bytes, padded to a 512-byte boundary. Opening the vault scans the
-journal from sector 2 and reconstructs the latest live directory and file
-namespace in memory. Replacement and deletion append new records; this version
-does not yet reclaim the sectors occupied by older records.
+## Verification status
 
-NTHFS1 is not encrypted. Paths and file contents may be readable with a hex
-editor or recovered by forensic carving. CRC-32 detects corruption; it does
-not provide confidentiality or authentication. File Explorer cannot mount the
-format because there is no Windows filesystem driver. At this stage it can be
-read by the NothingThere GUI, `nothingthere-store.exe`, a hex editor, or an
-independently written parser based on `nothingthere_store.cpp`.
+Software tests cover image CRUD/hash/corruption checks, the sector storage layer
+inside a file-backed region with outside canaries, damaged-superblock fallback,
+and mocked Windows workflows for planning, shrink/extend, refusals and failures.
+They do not exercise actual ATA commands, NTFS resizing, USB disconnects or the
+complete GUI on physical hardware. See [HARDWARE_TEST.md](docs/HARDWARE_TEST.md).
 
-## How the current implementation works end to end
-
-| Stage | Implementation | Verification |
-|---|---|---|
-| Identify | `nothingthere.exe` opens the selected `PhysicalDrive` and sends ATA commands through the Windows SCSI/SAT pass-through path. | ATA model, serial, current capacity, native capacity, HPA and DCO results are printed. |
-| Build vault | `nothingthere-store.exe` creates and edits a fixed-size local `.nth` image. | Both superblocks, record bounds, header CRCs and live-file CRCs are checked. |
-| Plan | The backend calculates the proposed visible boundary and inspects the partition table. | It refuses an existing capacity restriction, GPT, system disks, overlap or an insufficient safety gap. |
-| Write | The complete `.nth` image is written to the final native sectors while the disk is offline. | The range is flushed, read back and compared byte-for-byte. |
-| Conceal | ATA `SET MAX ADDRESS` changes the maximum address reported by the drive. | ATA IDENTIFY must report fewer current sectors than native sectors and `HPA state: enabled`. |
-| Normal use | Windows brings only the reduced-capacity NTFS area online. | File Explorer sees the normal partition but cannot address or list the final HPA sectors. |
-| Open vault | The app takes the disk offline, restores native capacity and copies the final range into a new local `.nth`. | The recovered image is verified and its NTHFS1 journal is scanned before files are listed. |
-| Reconceal | The edited image is written and verified again, then the same HPA boundary is enabled. | ATA capacity is checked before the visible NTFS area is brought online. |
-
-The local `.nth` is a working copy and remains a normal Windows file until the
-user removes it. Hiding the on-disk copy in an HPA does not automatically erase
-that local working copy. HPA concealment is also not encryption: a capable
-forensic examiner can restore native capacity and examine the final sectors.
-
-## Existing HPAs and multiple vaults
-
-An ATA HPA is **one maximum-address boundary**, not a list of independent
-hidden partitions. With 512-byte sectors, a 64 MiB HPA contains 131,072 final
-sectors. Repeating a 64 MiB operation selects the same boundary; it does not
-append another 64 MiB.
-
-The current behavior is deliberately:
-
-1. If a 64 MiB HPA is already enabled, the planner refuses to create another
-   HPA on top of it.
-2. **Inspect & expose existing HPA** verifies the existing restriction, keeps
-   the disk offline and restores native addressability without erasing data.
-3. Reading that final 64 MiB recovers the existing `.nth` image.
-4. Writing a different 64 MiB `.nth` to the same final range overwrites the
-   previous image; after reconcealment there is still one 64 MiB HPA.
-
-Therefore, the current implementation cannot store two independent 64 MiB
-`.nth` images by "stacking" two HPA commands. To preserve the first vault and
-increase the hidden capacity to 128 MiB, the safe current migration is:
-
-1. recover and verify the existing 64 MiB vault;
-2. create one new 128 MiB `.nth` image;
-3. export/import the live files from the old image into the new image;
-4. verify the new image;
-5. confirm that the visible partition leaves room for a 128 MiB boundary;
-6. write and verify the complete 128 MiB image; and
-7. create one 128 MiB HPA.
-
-For this prototype, **one larger NTHFS1 image is preferable to multiple images**.
-It already supports many files and directories, so `/vault-one` and
-`/vault-two` can provide logical organization without inventing multiple ATA
-boundaries. These directories are organizational only; they are not separate
-security or encryption domains.
-
-A future version could add either a tested grow/migration command or a separate
-container table that divides one HPA into multiple indexed NTHFS1 slots. The
-container approach would require new metadata redundancy, slot-boundary checks,
-recovery rules and GUI selection, while providing little benefit unless the
-project specifically requires independently replaceable vault images. It is
-not implemented in v0.3.
-
-## Build and software-only test
-
-Open PowerShell and run:
-
-```powershell
-Set-Location 'E:\Y3T1\DF\DF Project\ICT3215-Digital-Forensics\ata-reader-test'
-.\build.ps1
-.\tests\test_store.ps1
-```
-
-A successful test ends with:
-
-```text
-TEXT PREVIEW TEST PASSED - CRC-verified content was displayed
-CORRUPTION TEST PASSED - modified file data was rejected
-ALL STORE TESTS PASSED
-```
-
-## Custom filesystem commands
-
-```powershell
-.\nothingthere-store.exe create .\vault.nth 64
-.\nothingthere-store.exe mkdir .\vault.nth /documents
-.\nothingthere-store.exe put .\vault.nth C:\Evidence\known.txt /documents/known.txt
-.\nothingthere-store.exe list .\vault.nth
-.\nothingthere-store.exe verify .\vault.nth
-.\nothingthere-store.exe show .\vault.nth /documents/known.txt
-.\nothingthere-store.exe get .\vault.nth /documents/known.txt .\recovered.txt
-.\nothingthere-store.exe rename .\vault.nth /documents/known.txt /documents/renamed.txt
-.\nothingthere-store.exe delete .\vault.nth /documents/renamed.txt
-```
-
-Verify exported content independently:
-
-```powershell
-Get-FileHash -Algorithm SHA256 C:\Evidence\known.txt
-Get-FileHash -Algorithm SHA256 .\recovered.txt
-```
-
-## Hardware workflow summary
-
-Run PowerShell **as Administrator**. The example assumes the disposable SSK
-path is `PhysicalDrive2`, ATA serial `SZHYP015100802G0134`, and the desired HPA
-is exactly 64 MiB. Re-identify the disk every time; do not copy these identifiers
-if your output differs.
-
-```powershell
-.\nothingthere.exe --list
-.\nothingthere.exe --disk 2
-.\nothingthere.exe --plan-hpa --disk 2 --size-mib 64
-Set-Disk -Number 2 -IsOffline $true
-```
-
-Prepare and verify the filesystem image before touching the disk:
-
-```powershell
-.\nothingthere-store.exe create .\vault.nth 64
-.\nothingthere-store.exe mkdir .\vault.nth /documents
-.\nothingthere-store.exe put .\vault.nth C:\Evidence\known.txt /documents/known.txt
-.\nothingthere-store.exe verify .\vault.nth
-```
-
-Write it into the final 64 MiB, verify a byte-for-byte disk read-back, and then
-conceal that exact range:
-
-```powershell
-.\nothingthere.exe --write-hpa-image --disk 2 --image .\vault.nth --serial SZHYP015100802G0134
-.\nothingthere.exe --create-hpa --disk 2 --size-mib 64 --serial SZHYP015100802G0134
-.\nothingthere.exe --disk 2
-```
-
-The two changing commands require exact interactive phrases displayed by the
-program. After creation, the status output must report fewer current sectors
-than native sectors and `HPA state: enabled`.
-
-To expose and retrieve the store:
-
-```powershell
-.\nothingthere.exe --restore-native --disk 2 --serial SZHYP015100802G0134
-.\nothingthere.exe --read-hpa-image --disk 2 --image .\recovered-vault.nth --size-mib 64 --serial SZHYP015100802G0134
-.\nothingthere-store.exe verify .\recovered-vault.nth
-.\nothingthere-store.exe list .\recovered-vault.nth
-.\nothingthere-store.exe get .\recovered-vault.nth /documents/known.txt .\recovered.txt
-```
-
-After modifying `recovered-vault.nth`, write that image back and reconceal it
-using the same `--write-hpa-image` and `--create-hpa` commands.
-
-To destroy the concealed range, expose native capacity first and then zero the
-same size. The tool generates zeros, flushes them and verifies the complete
-range byte-for-byte:
-
-```powershell
-.\nothingthere.exe --restore-native --disk 2 --serial SZHYP015100802G0134
-.\nothingthere.exe --destroy-hpa --disk 2 --size-mib 64 --serial SZHYP015100802G0134
-```
-
-## Important current limitations
-
-- HPA creation uses temporary legacy `SET MAX ADDRESS` (`0xF9`) only and refuses
-  disks above the 28-bit sector limit. This matches the tested 60 GB drive but
-  is not general modern-drive support.
-- A USB/drive power cycle normally restores native capacity, so run the status
-  check and reconceal when required.
-- GPT is rejected because changing the visible end without relocating its
-  backup header would damage the layout.
-- Automatic resizing of an existing NTFS partition is not implemented. Prepare
-  an MBR layout whose last partition ends at least 1 MiB before the planned HPA
-  boundary. The GUI can bring an already-prepared volume online and open it,
-  but it deliberately will not silently repartition or format a disk.
-- HPA images are explicitly exported to a working file for filesystem changes;
-  securely remove working copies if this matters to the experiment.
-- A successful command proves the tested command/path/result, not universal
-  support for every ATA bridge or drive.
-
-Follow the complete evidence checklist in
-[HARDWARE_TEST.md](docs/HARDWARE_TEST.md).
+Previous instructions are retained in [V0_3_REFERENCE.md](docs/V0_3_REFERENCE.md).
