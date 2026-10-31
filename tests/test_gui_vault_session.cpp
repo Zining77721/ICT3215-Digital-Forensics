@@ -905,13 +905,28 @@ int main() {
         Check(!DirectSessionWasLost(operationFailure, L"Import /NTH_DIRECT_SESSION_INVALID/file.txt\n"), "user path supplied a session marker");
         Check(FormatConsoleOutput(importRefused, invalidSession).find(L"NTH_DIRECT_SESSION_INVALID") == std::wstring::npos,
             "internal session marker leaked into console text");
+        TaskResult interruptedImport = importRefused;
+        interruptedImport.exitCode = 3; interruptedImport.refreshVault = true;
+        const std::wstring interruptedOutput = L"NTH_STORE_REOPEN_REQUIRED\r\nStorage write interrupted.\n";
+        Check(StoreWriteNeedsReopen(interruptedImport, interruptedOutput), "interrupted mutation did not require reopening");
+        Check(!StoreWriteNeedsReopen(interruptedImport, L"Import /NTH_STORE_REOPEN_REQUIRED/file.txt\n"),
+            "user path forged an interrupted-write marker");
+        Check(!StoreWriteNeedsReopen(successfulPreview, interruptedOutput), "preview content required reopening");
+        interruptedImport.exitCode = 0;
+        Check(!StoreWriteNeedsReopen(interruptedImport, interruptedOutput), "successful operation required reopening");
+        interruptedImport.exitCode = 3;
+        Check(FormatConsoleOutput(interruptedImport, interruptedOutput).find(L"NTH_STORE_REOPEN_REQUIRED") == std::wstring::npos,
+            "internal interrupted-write marker leaked into console text");
 
         g_guided = {GuidedFlow::OpenHidden, 1, L"1", L"ATA-FIXTURE", L"150"};
         SetDirectMode(true);
         PopulateExpandedVaultList(L"FILE 1 /secret/test.txt\n");
         SelectVaultRow(0);
         g_selectionAfterRefresh = L"/secret/test.txt";
-        EndStaleDirectSession();
+        EndStaleDirectSession(true);
+        Check(GetText(g_status).find(L"committed result") != std::wstring::npos &&
+            GetText(g_locationLabel).find(L"still be exposed") != std::wstring::npos,
+            "interrupted write did not explain uncertain commit and exposure");
         Check(!g_direct && g_sessionStale, "failed source kept claiming direct editing");
         Check(SelectedVaultPath().empty() && g_selectionAfterRefresh.empty() &&
             ListView_GetItemCount(g_vaultList) == 0, "stale file UI was retained");

@@ -26,7 +26,8 @@
 namespace {
 
 constexpr std::uint32_t kSectorSize = 512;
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kLegacyVersion = 1;
+constexpr std::uint32_t kVersion = 2;
 constexpr std::uint64_t kFirstRecordSector = 2;
 
 #pragma pack(push, 1)
@@ -53,6 +54,14 @@ struct RecordHeader {
     std::uint32_t headerCrc32;
     std::uint32_t reserved;
 };
+
+struct SnapshotRoot {
+    char magic[8];
+    std::uint64_t firstSector; // Zero means the snapshot is inline in this superblock.
+    std::uint64_t bytes;
+    std::uint32_t crc32;
+    std::uint32_t reserved;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(Superblock) == kSectorSize, "superblock must occupy one sector");
@@ -65,13 +74,37 @@ enum class RecordType : std::uint32_t {
     Rename = 4,
 };
 
+struct Extent {
+    std::uint64_t start{}, count{};
+};
+
 struct Node {
     bool directory{};
     std::uint64_t dataSector{};
     std::uint64_t dataSize{};
     std::uint32_t dataCrc32{};
     std::int64_t timestamp{};
+    std::vector<Extent> extents;
 };
+
+constexpr std::size_t kInlineSnapshotBytes = sizeof(Superblock::reserved) - sizeof(SnapshotRoot);
+constexpr std::size_t kMetadataPayload = kSectorSize - sizeof(std::uint64_t);
+
+std::uint64_t DataSectors(std::uint64_t bytes) {
+    return bytes / kSectorSize + (bytes % kSectorSize != 0);
+}
+
+template<class T> void Pack(std::vector<std::uint8_t>& bytes, const T& value) {
+    const auto* begin = reinterpret_cast<const std::uint8_t*>(&value);
+    bytes.insert(bytes.end(), begin, begin + sizeof(value));
+}
+
+template<class T> bool Unpack(const std::vector<std::uint8_t>& bytes, std::size_t& position, T& value) {
+    if (position > bytes.size() || sizeof(value) > bytes.size() - position) return false;
+    std::memcpy(&value, bytes.data() + position, sizeof(value));
+    position += sizeof(value);
+    return true;
+}
 
 std::uint32_t Crc32(const std::uint8_t* data, std::size_t size) {
     std::uint32_t crc = 0xffffffffu;
@@ -105,6 +138,18 @@ std::optional<PhysicalStoreTarget> g_physicalTarget;
 #ifdef NTH_STORE_TESTING
 struct TestRegion { std::string path; std::uint64_t base, count; };
 std::optional<TestRegion> g_testRegion;
+struct TestIoFault { std::int64_t after; bool tear; bool fired{}; };
+std::optional<TestIoFault> g_testIoFault;
+std::uint64_t g_testIoCalls{};
+bool TestIoFails() {
+    ++g_testIoCalls;
+    if (!g_testIoFault) return false;
+    if (g_testIoFault->fired || g_testIoFault->after-- == 0) {
+        g_testIoFault->fired = true;
+        return true;
+    }
+    return false;
+}
 #endif
 
 class SectorImage {
@@ -187,10 +232,27 @@ public:
 
     bool Write(std::uint64_t sector, const std::uint8_t* buffer,
                std::uint32_t count = 1) {
+#ifdef NTH_STORE_TESTING
+        if (TestIoFails()) {
+            if (g_testIoFault->tear && sector < sectors_ && count == 1) {
+                std::array<std::uint8_t, kSectorSize> torn{};
+                if (Transfer(sector, torn.data(), 1, false)) {
+                    std::copy(buffer, buffer + kSectorSize / 2, torn.begin());
+                    Transfer(sector, torn.data(), 1, true);
+                }
+            }
+            return false;
+        }
+#endif
         return Transfer(sector, const_cast<std::uint8_t*>(buffer), count, true);
     }
 
-    bool Flush() { return ataData_ ? AtaFlushCache(handle_) : FlushFileBuffers(handle_) != FALSE; }
+    bool Flush() {
+#ifdef NTH_STORE_TESTING
+        if (TestIoFails()) return false;
+#endif
+        return ataData_ ? AtaFlushCache(handle_) : FlushFileBuffers(handle_) != FALSE;
+    }
 
 private:
     bool Transfer(std::uint64_t sector, std::uint8_t* buffer,
@@ -303,7 +365,9 @@ public:
         super_.totalSectors = image_.SectorCount();
         super_.nextFreeSector = kFirstRecordSector;
         super_.nextSequence = 1;
-        if (!WriteSuperblocks()) return false;
+        SetSnapshotRoot(super_, Serialize(nodes_), {});
+        if (!WriteSuperblocks(super_)) return false;
+        matchingRoots_ = {true, true};
         std::cout << "Created NothingThere filesystem image: " << imagePath << "\n"
                   << "  size: " << sizeMiB << " MiB\n"
                   << "  sectors: " << super_.totalSectors << "\n";
@@ -320,16 +384,25 @@ public:
             std::cerr << "No valid NothingThere superblock was found.\n";
             return false;
         }
-        super_ = one && two
-            ? (one->nextSequence >= two->nextSequence ? *one : *two)
-            : (one ? *one : *two);
-        if (super_.totalSectors != image_.SectorCount() ||
-            super_.nextFreeSector < kFirstRecordSector ||
-            super_.nextFreeSector > super_.totalSectors) {
-            std::cerr << "Superblock bounds do not match the image.\n";
-            return false;
+        std::vector<Superblock> candidates;
+        if (one) candidates.push_back(*one);
+        if (two) candidates.push_back(*two);
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.nextSequence > b.nextSequence;
+        });
+        for (const auto& candidate : candidates) {
+            super_ = candidate;
+            nodes_.clear(); metadataSectors_.clear();
+            if (super_.totalSectors != image_.SectorCount() || super_.totalSectors < 128) continue;
+            const bool loaded = super_.version == kLegacyVersion ?
+                (super_.nextFreeSector >= 2 && super_.nextFreeSector <= super_.totalSectors && Scan()) : LoadSnapshot();
+            if (!loaded || !ValidateNodes(nodes_, metadataSectors_)) continue;
+            matchingRoots_[0] = one && std::memcmp(&*one, &candidate, sizeof(candidate)) == 0;
+            matchingRoots_[1] = two && std::memcmp(&*two, &candidate, sizeof(candidate)) == 0;
+            return true;
         }
-        return Scan();
+        std::cerr << "No valid filesystem snapshot was found.\n";
+        return false;
     }
 
     bool Mkdir(const std::string& rawPath) {
@@ -340,9 +413,9 @@ public:
             return false;
         }
         if (!DirectoryExists(ParentPath(*path))) return false;
-        if (!Append(RecordType::Mkdir, *path, {})) return false;
-        nodes_[*path] = Node{true, 0, 0, 0, Now()};
-        return true;
+        auto updated = nodes_;
+        updated[*path] = Node{true, 0, 0, 0, Now(), {}};
+        return Commit(std::move(updated), {});
     }
 
     bool Put(const std::string& source, const std::string& rawPath) {
@@ -350,7 +423,7 @@ public:
     }
 
     bool PutMany(const std::vector<std::pair<std::string, std::string>>& files) {
-        if (files.empty() || super_.nextFreeSector > super_.totalSectors) return false;
+        if (files.empty() || writeFailed_) return false;
         struct PendingPut {
             std::string path;
             std::ifstream input;
@@ -359,9 +432,8 @@ public:
         };
         std::vector<PendingPut> pending;
         std::set<std::string> destinations;
-        auto remaining = super_.totalSectors - super_.nextFreeSector;
-        // The store stays exclusively open throughout this preflight and import.
-        // Include a header and sector padding for every file, even replacements.
+        auto remaining = FreeSectors(FreeExtents());
+        // Validate the whole batch and its copy-on-write data before any writes.
         for (const auto& file : files) {
             const auto path = NormalizePath(file.second);
             if (!path) return BadPath();
@@ -382,9 +454,9 @@ public:
                 std::cerr << "Source file is too large. No files imported.\n";
                 return false;
             }
-            const auto sectors = 1 + (static_cast<std::uint64_t>(length) + kSectorSize - 1) / kSectorSize;
+            const auto sectors = DataSectors(static_cast<std::uint64_t>(length));
             if (sectors > remaining) {
-                std::cerr << "NothingThere store is full. The complete import does not fit; no files imported.\n";
+                std::cerr << "Insufficient free space to stage the complete import safely; no files imported.\n";
                 return false;
             }
             remaining -= sectors;
@@ -402,11 +474,15 @@ public:
                 return false;
             }
         }
+        auto updated = nodes_;
+        std::map<std::string, std::vector<std::uint8_t>> data;
+        for (auto& item : pending) {
+            updated[item.path] = Node{false, 0, static_cast<std::uint64_t>(item.size),
+                                     Crc32(item.data.data(), item.size), Now(), {}};
+            data.emplace(item.path, std::move(item.data));
+        }
+        if (!Commit(std::move(updated), data)) return false;
         for (const auto& item : pending) {
-            const auto sector = super_.nextFreeSector;
-            if (!Append(RecordType::Put, item.path, item.data)) return false;
-            nodes_[item.path] = Node{false, sector + 1, static_cast<std::uint64_t>(item.size),
-                                    Crc32(item.data.data(), item.size), Now()};
             std::cout << "Stored " << item.size << " bytes at " << item.path << "\n";
         }
         return true;
@@ -522,8 +598,9 @@ public:
                 }
             }
         }
-        if (!Append(RecordType::Delete, *path, {})) return false;
-        nodes_.erase(*path);
+        auto updated = nodes_;
+        updated.erase(*path);
+        if (!Commit(std::move(updated), {})) return false;
         std::cout << "Deleted " << *path << "\n";
         return true;
     }
@@ -538,9 +615,16 @@ public:
             return false;
         }
         if (!DirectoryExists(ParentPath(*newPath))) return false;
-        const std::vector<std::uint8_t> payload(newPath->begin(), newPath->end());
-        if (!Append(RecordType::Rename, *oldPath, payload)) return false;
-        ApplyRename(*oldPath, *newPath);
+        if (newPath->rfind(*oldPath + "/", 0) == 0) return BadPath();
+        auto updated = nodes_;
+        for (const auto& entry : nodes_) {
+            if (entry.first != *oldPath && entry.first.rfind(*oldPath + "/", 0) != 0) continue;
+            const auto target = *newPath + entry.first.substr(oldPath->size());
+            if (nodes_.count(target)) return BadPath();
+            updated.erase(entry.first);
+            updated.emplace(target, entry.second);
+        }
+        if (!Commit(std::move(updated), {})) return false;
         std::cout << "Renamed " << *oldPath << " to " << *newPath << "\n";
         return true;
     }
@@ -552,10 +636,14 @@ public:
                       << std::setw(10) << (item.second.directory ? 0 : item.second.dataSize)
                       << "  " << item.first << "\n";
         }
-        const auto used = super_.nextFreeSector;
-        std::cout << "\nAppend space: " << used << "/" << super_.totalSectors
-                  << " sectors used, " << (super_.totalSectors - used)
-                  << " sectors available\n";
+        const auto free = FreeSectors(FreeExtents());
+        std::cout << "\nStorage space: " << (super_.totalSectors - free) << "/" << super_.totalSectors
+                  << " sectors allocated, " << free << " sectors free (" << free * kSectorSize << " bytes).\n";
+        if (super_.version == kLegacyVersion)
+            std::cout << "Legacy append store: upgrades to reusable allocation on the next successful edit.\n";
+        else
+            std::cout << "Metadata reserve: " << metadataSectors_.size()
+                      << " free sector(s); safe replacements also need space for the new data before the old data is released.\n";
     }
 
     bool Verify() {
@@ -569,7 +657,7 @@ public:
             }
             ++checked;
         }
-        std::cout << "VERIFY PASS - journal, bounds, and CRC-32 checked for "
+        std::cout << "VERIFY PASS - filesystem metadata, allocation bounds, and CRC-32 checked for "
                   << checked << " live file(s).\n";
         return true;
     }
@@ -595,13 +683,252 @@ private:
         return true;
     }
 
+    using Nodes = std::map<std::string, Node>;
+
+    static std::vector<std::uint8_t> Serialize(const Nodes& nodes) {
+        std::vector<std::uint8_t> bytes;
+        Pack(bytes, static_cast<std::uint64_t>(nodes.size()));
+        for (const auto& entry : nodes) {
+            const auto& node = entry.second;
+            Pack(bytes, static_cast<std::uint32_t>(node.directory));
+            Pack(bytes, static_cast<std::uint32_t>(entry.first.size()));
+            Pack(bytes, node.dataSize); Pack(bytes, node.timestamp); Pack(bytes, node.dataCrc32);
+            Pack(bytes, static_cast<std::uint32_t>(node.extents.size()));
+            bytes.insert(bytes.end(), entry.first.begin(), entry.first.end());
+            for (const auto& extent : node.extents) { Pack(bytes, extent.start); Pack(bytes, extent.count); }
+        }
+        return bytes;
+    }
+
+    static void SetSnapshotRoot(Superblock& value, const std::vector<std::uint8_t>& bytes,
+                                const std::vector<std::uint64_t>& sectors) {
+        std::memset(value.reserved, 0, sizeof(value.reserved));
+        SnapshotRoot root{};
+        std::memcpy(root.magic, "NTHMAP2", 8);
+        root.bytes = bytes.size(); root.crc32 = Crc32(bytes.data(), bytes.size());
+        root.firstSector = sectors.empty() ? 0 : sectors.front();
+        std::memcpy(value.reserved, &root, sizeof(root));
+        if (sectors.empty()) std::memcpy(value.reserved + sizeof(root), bytes.data(), bytes.size());
+    }
+
+    bool LoadSnapshot() {
+        SnapshotRoot root{};
+        std::memcpy(&root, super_.reserved, sizeof(root));
+        if (std::memcmp(root.magic, "NTHMAP2", 8) != 0 || root.reserved ||
+            root.bytes < sizeof(std::uint64_t) || root.bytes > std::numeric_limits<std::size_t>::max() ||
+            root.bytes > (super_.totalSectors - 2) * kMetadataPayload) return false;
+        std::vector<std::uint8_t> bytes;
+        if (!root.firstSector) {
+            if (root.bytes > kInlineSnapshotBytes) return false;
+            bytes.assign(super_.reserved + sizeof(root), super_.reserved + sizeof(root) + root.bytes);
+        } else {
+            auto sector = root.firstSector;
+            auto remaining = root.bytes;
+            std::set<std::uint64_t> visited;
+            while (remaining) {
+                if (sector < 2 || sector >= super_.totalSectors || !visited.insert(sector).second) return false;
+                std::array<std::uint8_t, kSectorSize> block{};
+                if (!image_.Read(sector, block.data())) return false;
+                metadataSectors_.push_back(sector);
+                std::memcpy(&sector, block.data(), sizeof(sector));
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kMetadataPayload));
+                bytes.insert(bytes.end(), block.begin() + sizeof(sector), block.begin() + sizeof(sector) + count);
+                remaining -= count;
+            }
+            if (sector != 0) return false;
+        }
+        if (Crc32(bytes.data(), bytes.size()) != root.crc32) {
+            std::cerr << "Filesystem metadata CRC mismatch.\n";
+            return false;
+        }
+        std::size_t position{};
+        std::uint64_t count{};
+        if (!Unpack(bytes, position, count) || count > bytes.size() / 32) return false;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            Node node{};
+            std::uint32_t directory{}, pathSize{}, extents{};
+            if (!Unpack(bytes, position, directory) || directory > 1 || !Unpack(bytes, position, pathSize) ||
+                !Unpack(bytes, position, node.dataSize) || !Unpack(bytes, position, node.timestamp) ||
+                !Unpack(bytes, position, node.dataCrc32) || !Unpack(bytes, position, extents) ||
+                pathSize < 2 || pathSize > kSectorSize - sizeof(RecordHeader) || pathSize > bytes.size() - position) return false;
+            std::string path(reinterpret_cast<const char*>(bytes.data() + position), pathSize);
+            position += pathSize;
+            if (extents > (bytes.size() - position) / 16) return false;
+            node.directory = directory != 0;
+            for (std::uint32_t extent = 0; extent < extents; ++extent) {
+                Extent range{};
+                if (!Unpack(bytes, position, range.start) || !Unpack(bytes, position, range.count)) return false;
+                node.extents.push_back(range);
+            }
+            node.dataSector = node.extents.empty() ? 0 : node.extents.front().start;
+            if (!nodes_.emplace(std::move(path), std::move(node)).second) return false;
+        }
+        return position == bytes.size();
+    }
+
+    bool ValidateNodes(const Nodes& nodes, const std::vector<std::uint64_t>& metadata) const {
+        std::vector<Extent> ranges{{0, 2}};
+        for (const auto sector : metadata) ranges.push_back({sector, 1});
+        for (const auto& entry : nodes) {
+            const auto path = NormalizePath(entry.first);
+            if (!path || *path != entry.first) return false;
+            const auto parent = ParentPath(entry.first);
+            const auto found = nodes.find(parent);
+            if (parent != "/" && (found == nodes.end() || !found->second.directory)) return false;
+            const auto& node = entry.second;
+            if (node.directory && (node.dataSize || node.dataCrc32 || !node.extents.empty())) return false;
+            std::uint64_t sectors{};
+            for (const auto& extent : node.extents) {
+                if (extent.start < 2 || extent.start >= super_.totalSectors || !extent.count ||
+                    extent.count > super_.totalSectors - extent.start ||
+                    extent.count > super_.totalSectors - sectors) return false;
+                sectors += extent.count;
+                ranges.push_back(extent);
+            }
+            if (sectors != DataSectors(node.dataSize) || (!node.dataSize && node.dataCrc32)) return false;
+        }
+        std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.start < b.start; });
+        std::uint64_t end{};
+        for (const auto& range : ranges) {
+            if (!range.count || range.start < end || range.start >= super_.totalSectors ||
+                range.count > super_.totalSectors - range.start) return false;
+            end = range.start + range.count;
+        }
+        return true;
+    }
+
+    std::vector<Extent> FreeExtents() const {
+        std::vector<Extent> used{{0, 2}};
+        if (super_.version == kLegacyVersion) {
+            // Until the new root commits, the complete legacy journal must survive.
+            if (super_.nextFreeSector > 2) used.push_back({2, super_.nextFreeSector - 2});
+        } else {
+            for (const auto& entry : nodes_)
+                used.insert(used.end(), entry.second.extents.begin(), entry.second.extents.end());
+            for (const auto sector : metadataSectors_) used.push_back({sector, 1});
+        }
+        std::sort(used.begin(), used.end(), [](auto a, auto b) { return a.start < b.start; });
+        std::vector<Extent> free;
+        std::uint64_t end{};
+        for (const auto& extent : used) {
+            if (extent.start > end) free.push_back({end, extent.start - end});
+            end = std::max(end, extent.start + extent.count);
+        }
+        if (end < super_.totalSectors) free.push_back({end, super_.totalSectors - end});
+        return free;
+    }
+
+    static std::uint64_t FreeSectors(const std::vector<Extent>& free) {
+        std::uint64_t count{};
+        for (const auto& extent : free) count += extent.count;
+        return count;
+    }
+
+    static bool Allocate(std::vector<Extent>& free, std::uint64_t count, std::vector<Extent>& allocated) {
+        for (auto& extent : free) {
+            const auto take = std::min(count, extent.count);
+            if (take) allocated.push_back({extent.start, take});
+            extent.start += take; extent.count -= take; count -= take;
+            if (!count) return true;
+        }
+        return count == 0;
+    }
+
+    bool WriteFailure() {
+        writeFailed_ = true;
+        std::cerr << "NTH_STORE_REOPEN_REQUIRED\n";
+        std::cerr << "Storage write interrupted. Reopen the store to determine the committed state before retrying.\n";
+        return false;
+    }
+
+    bool NoSpace() const {
+        std::cerr << "Insufficient free space for safe data staging and metadata reserve. No changes committed.\n";
+        if (super_.version == kLegacyVersion)
+            std::cerr << "A full legacy journal may need an export/backup and rebuild before it can upgrade.\n";
+        return false;
+    }
+
+    bool Commit(Nodes updated, const std::map<std::string, std::vector<std::uint8_t>>& data) {
+        if (writeFailed_ || super_.nextSequence == std::numeric_limits<std::uint64_t>::max()) return false;
+        auto free = FreeExtents();
+        for (const auto& item : data) {
+            auto& node = updated.at(item.first);
+            if (!Allocate(free, DataSectors(node.dataSize), node.extents)) return NoSpace();
+            node.dataSector = node.extents.empty() ? 0 : node.extents.front().start;
+        }
+        const auto snapshot = Serialize(updated);
+        const auto metadataCount = snapshot.size() <= kInlineSnapshotBytes ? 0 :
+            snapshot.size() / kMetadataPayload + (snapshot.size() % kMetadataPayload != 0);
+        std::vector<Extent> metadataRanges;
+        if (!Allocate(free, metadataCount, metadataRanges)) return NoSpace();
+        std::vector<std::uint64_t> metadata;
+        for (const auto& extent : metadataRanges)
+            for (std::uint64_t index = 0; index < extent.count; ++index) metadata.push_back(extent.start + index);
+        if (!ValidateNodes(updated, metadata)) return BadPath();
+        std::uint64_t allocated = 2 + metadataCount;
+        for (const auto& entry : updated)
+            for (const auto& extent : entry.second.extents) allocated += extent.count;
+        // Keep enough space for a subsequent metadata-only transaction (notably
+        // deletion), even when file data fills all other allocatable sectors.
+        if (allocated > super_.totalSectors || metadataCount > super_.totalSectors - allocated) return NoSpace();
+        if (super_.version == kLegacyVersion) {
+            for (const auto& entry : nodes_) {
+                std::vector<std::uint8_t> check;
+                if (!entry.second.directory && !ReadNodeData(entry.second, check, true)) return false;
+            }
+        }
+
+        // Repair only stale/bad root slots first. Never overwrite the sole valid
+        // root while synchronising after an interrupted previous commit.
+        for (std::size_t slot = 0; slot < matchingRoots_.size(); ++slot) {
+            if (!matchingRoots_[slot] && !WriteRoot(slot, super_)) return WriteFailure();
+            matchingRoots_[slot] = true;
+        }
+        for (const auto& item : data) {
+            std::size_t offset{};
+            for (const auto& extent : updated.at(item.first).extents) {
+                for (std::uint64_t index = 0; index < extent.count; ++index) {
+                    std::array<std::uint8_t, kSectorSize> block{};
+                    const auto count = std::min<std::size_t>(kSectorSize, item.second.size() - offset);
+                    if (count) std::memcpy(block.data(), item.second.data() + offset, count);
+                    if (!image_.Write(extent.start + index, block.data())) return WriteFailure();
+                    offset += count;
+                }
+            }
+        }
+        if (!image_.Flush()) return WriteFailure();
+        for (const auto& item : data) {
+            std::vector<std::uint8_t> check;
+            if (!ReadNodeData(updated.at(item.first), check, true)) return WriteFailure();
+        }
+        std::size_t offset{};
+        for (std::size_t index = 0; index < metadata.size(); ++index) {
+            std::array<std::uint8_t, kSectorSize> block{}, check{};
+            const auto next = index + 1 == metadata.size() ? std::uint64_t{} : metadata[index + 1];
+            std::memcpy(block.data(), &next, sizeof(next));
+            const auto count = std::min<std::size_t>(kMetadataPayload, snapshot.size() - offset);
+            std::memcpy(block.data() + sizeof(next), snapshot.data() + offset, count);
+            if (!image_.Write(metadata[index], block.data()) || !image_.Read(metadata[index], check.data()) ||
+                check != block) return WriteFailure();
+            offset += count;
+        }
+        if (!image_.Flush()) return WriteFailure();
+        auto next = super_;
+        next.version = kVersion; next.nextFreeSector = 2; ++next.nextSequence;
+        SetSnapshotRoot(next, snapshot, metadata);
+        if (!WriteSuperblocks(next)) return WriteFailure();
+        super_ = next; nodes_ = std::move(updated); metadataSectors_ = std::move(metadata);
+        matchingRoots_ = {true, true};
+        return true;
+    }
+
     std::optional<Superblock> DecodeSuperblock(
         std::array<std::uint8_t, kSectorSize> sector) {
         Superblock value{};
         std::memcpy(&value, sector.data(), sizeof(value));
         const std::array<char, 8> magic{'N','T','H','F','S','1','\0','\0'};
         if (!std::equal(magic.begin(), magic.end(), value.magic) ||
-            value.version != kVersion || value.sectorSize != kSectorSize) {
+            (value.version != kLegacyVersion && value.version != kVersion) || value.sectorSize != kSectorSize) {
             return std::nullopt;
         }
         const auto stored = value.crc32;
@@ -611,15 +938,19 @@ private:
         return value;
     }
 
-    bool WriteSuperblocks() {
+    bool WriteRoot(std::uint64_t slot, Superblock value) {
         std::array<std::uint8_t, kSectorSize> sector{};
-        super_.crc32 = 0;
-        std::memcpy(sector.data(), &super_, sizeof(super_));
-        super_.crc32 = Crc32(sector.data(), sector.size());
-        std::memcpy(sector.data(), &super_, sizeof(super_));
-        // Backup first: after interruption, opening chooses the newest valid copy.
-        return image_.Write(1, sector.data()) && image_.Flush() &&
-               image_.Write(0, sector.data()) && image_.Flush();
+        value.crc32 = 0;
+        std::memcpy(sector.data(), &value, sizeof(value));
+        value.crc32 = Crc32(sector.data(), sector.size());
+        std::memcpy(sector.data(), &value, sizeof(value));
+        std::array<std::uint8_t, kSectorSize> check{};
+        return image_.Write(slot, sector.data()) && image_.Flush() &&
+               image_.Read(slot, check.data()) && check == sector;
+    }
+
+    bool WriteSuperblocks(const Superblock& value) {
+        return WriteRoot(1, value) && WriteRoot(0, value);
     }
 
     bool Scan() {
@@ -633,7 +964,7 @@ private:
             std::memcpy(&header, headerSector.data(), sizeof(header));
             const std::array<char, 8> magic{'N','T','H','R','E','C','1','\0'};
             if (!std::equal(magic.begin(), magic.end(), header.magic) ||
-                header.version != kVersion || header.pathSize == 0 ||
+                header.version != kLegacyVersion || header.pathSize == 0 ||
                 header.pathSize > kSectorSize - sizeof(RecordHeader) ||
                 header.sequence <= previousSequence) {
                 std::cerr << "Invalid record header at sector " << sector << ".\n";
@@ -654,8 +985,7 @@ private:
                 std::cerr << "Invalid path in record at sector " << sector << ".\n";
                 return false;
             }
-            const auto dataSectors =
-                (header.dataSize + kSectorSize - 1) / kSectorSize;
+            const auto dataSectors = DataSectors(header.dataSize);
             if (dataSectors > super_.nextFreeSector - sector - 1) {
                 std::cerr << "Record data exceeds filesystem boundary.\n";
                 return false;
@@ -663,16 +993,16 @@ private:
             const auto type = static_cast<RecordType>(header.type);
             if (type == RecordType::Put) {
                 nodes_[path] = Node{false, sector + 1, header.dataSize,
-                                    header.dataCrc32, header.timestamp};
+                                    header.dataCrc32, header.timestamp, {}};
             } else if (type == RecordType::Mkdir) {
                 if (header.dataSize != 0) return false;
-                nodes_[path] = Node{true, 0, 0, 0, header.timestamp};
+                nodes_[path] = Node{true, 0, 0, 0, header.timestamp, {}};
             } else if (type == RecordType::Delete) {
                 if (header.dataSize != 0) return false;
                 nodes_.erase(path);
             } else if (type == RecordType::Rename) {
                 Node payloadNode{false, sector + 1, header.dataSize,
-                                 header.dataCrc32, header.timestamp};
+                                 header.dataCrc32, header.timestamp, {}};
                 std::vector<std::uint8_t> payload;
                 if (!ReadNodeData(payloadNode, payload, true)) return false;
                 const std::string newPath(payload.begin(), payload.end());
@@ -688,6 +1018,9 @@ private:
             sector += 1 + dataSectors;
         }
         if (sector != super_.nextFreeSector) return false;
+        for (auto& entry : nodes_)
+            if (!entry.second.directory && entry.second.dataSize)
+                entry.second.extents.push_back({entry.second.dataSector, DataSectors(entry.second.dataSize)});
         return true;
     }
 
@@ -706,60 +1039,27 @@ private:
         for (auto& item : replacements) nodes_.insert(std::move(item));
     }
 
-    bool Append(RecordType type, const std::string& path,
-                const std::vector<std::uint8_t>& data) {
-        const auto dataSectors =
-            (static_cast<std::uint64_t>(data.size()) + kSectorSize - 1) / kSectorSize;
-        if (super_.nextFreeSector > super_.totalSectors ||
-            1 + dataSectors > super_.totalSectors - super_.nextFreeSector) {
-            std::cerr << "NothingThere store is full.\n";
-            return false;
-        }
-        std::array<std::uint8_t, kSectorSize> headerSector{};
-        RecordHeader header{};
-        const std::array<char, 8> magic{'N','T','H','R','E','C','1','\0'};
-        std::copy(magic.begin(), magic.end(), header.magic);
-        header.version = kVersion;
-        header.type = static_cast<std::uint32_t>(type);
-        header.sequence = super_.nextSequence;
-        header.timestamp = Now();
-        header.dataSize = data.size();
-        header.pathSize = static_cast<std::uint32_t>(path.size());
-        header.dataCrc32 = Crc32(data.data(), data.size());
-        std::memcpy(headerSector.data(), &header, sizeof(header));
-        std::memcpy(headerSector.data() + sizeof(header), path.data(), path.size());
-        header.headerCrc32 = Crc32(headerSector.data(), headerSector.size());
-        std::memcpy(headerSector.data(), &header, sizeof(header));
-
-        if (!image_.Write(super_.nextFreeSector, headerSector.data())) return false;
-        for (std::uint64_t index = 0; index < dataSectors; ++index) {
-            std::array<std::uint8_t, kSectorSize> dataSector{};
-            const auto offset = static_cast<std::size_t>(index * kSectorSize);
-            const auto count = std::min<std::size_t>(kSectorSize, data.size() - offset);
-            if (count) std::memcpy(dataSector.data(), data.data() + offset, count);
-            if (!image_.Write(super_.nextFreeSector + 1 + index, dataSector.data()))
-                return false;
-        }
-        if (!image_.Flush()) return false;
-        super_.nextFreeSector += 1 + dataSectors;
-        ++super_.nextSequence;
-        return WriteSuperblocks();
-    }
-
     bool ReadNodeData(const Node& node, std::vector<std::uint8_t>& data,
                       bool verifyCrc) {
         if (node.dataSize > std::numeric_limits<std::size_t>::max()) return false;
-        const auto sectors = (node.dataSize + kSectorSize - 1) / kSectorSize;
-        if (node.dataSector > super_.totalSectors ||
-            sectors > super_.totalSectors - node.dataSector) return false;
+        auto extents = node.extents;
+        // Legacy journal records (including rename payloads) are contiguous.
+        if (extents.empty() && node.dataSize) extents.push_back({node.dataSector, DataSectors(node.dataSize)});
         data.resize(static_cast<std::size_t>(node.dataSize));
-        for (std::uint64_t index = 0; index < sectors; ++index) {
-            std::array<std::uint8_t, kSectorSize> sector{};
-            if (!image_.Read(node.dataSector + index, sector.data())) return false;
-            const auto offset = static_cast<std::size_t>(index * kSectorSize);
-            const auto count = std::min<std::size_t>(kSectorSize, data.size() - offset);
-            if (count) std::memcpy(data.data() + offset, sector.data(), count);
+        std::size_t offset{};
+        for (const auto& extent : extents) {
+            if (extent.start < 2 || extent.start >= super_.totalSectors ||
+                extent.count > super_.totalSectors - extent.start) return false;
+            for (std::uint64_t index = 0; index < extent.count; ++index) {
+                if (offset >= data.size()) return false;
+                std::array<std::uint8_t, kSectorSize> sector{};
+                if (!image_.Read(extent.start + index, sector.data())) return false;
+                const auto count = std::min<std::size_t>(kSectorSize, data.size() - offset);
+                if (count) std::memcpy(data.data() + offset, sector.data(), count);
+                offset += count;
+            }
         }
+        if (offset != data.size()) return false;
         if (verifyCrc && Crc32(data.data(), data.size()) != node.dataCrc32) {
             std::cerr << "File data CRC mismatch.\n";
             return false;
@@ -770,10 +1070,13 @@ private:
     SectorImage image_;
     Superblock super_{};
     std::map<std::string, Node> nodes_;
+    std::vector<std::uint64_t> metadataSectors_;
+    std::array<bool, 2> matchingRoots_{};
+    bool writeFailed_{};
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere custom filesystem v0.5\n\n"
+    std::cout << "NothingThere custom filesystem v0.5.1\n\n"
               << "Direct: --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"

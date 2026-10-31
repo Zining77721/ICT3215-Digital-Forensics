@@ -24,9 +24,8 @@ void TestBatchImports(const std::string& root) {
     g_testRegion = TestRegion{disk, 1, 2048}; // 1 MiB bounded store with canaries on each side.
     { Store store; Check(store.Create("region", 1), "create batch store"); }
     const auto before = ReadTestFile(disk);
-    // Both files individually fit; their raw bytes together exactly fill the
-    // available sectors, but two additional record headers make the batch too big.
-    write(first, 1023 * 512, 'A'); write(second, 1023 * 512, 'B');
+    // Both files individually fit; their combined data exceeds the store.
+    write(first, 1024 * 512, 'A'); write(second, 1024 * 512, 'B');
     { Store store; Check(store.Open("region"), "open batch capacity test");
       Check(!store.PutMany({{first, "/first.pdf"}, {second, "/second.png"}}), "oversized batch accepted");
       Check(!store.Get("/first.pdf", output) && !store.Get("/second.png", output), "oversized batch partially imported");
@@ -37,8 +36,8 @@ void TestBatchImports(const std::string& root) {
       Check(!store.PutMany({{first, "/same"}, {second, "/same"}}), "duplicate destination accepted");
       Check(!store.PutMany({{first, "/first.pdf"}, {second, "/missing/second.png"}}), "missing parent accepted"); }
     Check(ReadTestFile(disk) == before, "invalid later source or destination partially imported");
-    // These sizes fit exactly after allowing for both headers and superblocks.
-    write(first, 1022 * 512, 'A'); write(second, 1022 * 512, 'B');
+    // Two small file descriptors fit inside the superblocks. Data fills the rest.
+    write(first, 1023 * 512, 'A'); write(second, 1023 * 512, 'B');
     { Store store; Check(store.Open("region"), "open exact-fit batch test");
       Check(store.PutMany({{first, "/first.pdf"}, {second, "/second.png"}}), "exact-fit batch refused"); }
     { Store store; Check(store.Open("region"), "reopen successful batch");
@@ -46,10 +45,15 @@ void TestBatchImports(const std::string& root) {
       Check(store.Get("/first.pdf", output) && ReadTestFile(output) == ReadTestFile(first), "first binary batch file changed");
       Check(store.Get("/second.png", output) && ReadTestFile(output) == ReadTestFile(second), "second binary batch file changed"); }
     const auto full = ReadTestFile(disk);
+    { Store store; Check(store.Open("region"), "open full same-size replacement");
+      Check(!store.PutMany({{first, "/first.pdf"}, {second, "/second.png"}}), "unsafe full-store data overwrite accepted"); }
+    Check(ReadTestFile(disk) == full, "rejected safe-write staging changed existing files");
     write(first, 0, 'A'); write(second, 0, 'B');
     { Store store; Check(store.Open("region"), "open full replacement batch test");
-      Check(!store.PutMany({{first, "/first.pdf"}, {second, "/second.png"}}), "full store accepted replacements without header space"); }
-    Check(ReadTestFile(disk) == full, "rejected replacements changed existing files");
+      Check(store.PutMany({{first, "/first.pdf"}, {second, "/second.png"}}), "empty replacements could not release full-store data"); }
+    { Store store; Check(store.Open("region"), "reopen released batch");
+      Check(store.Get("/first.pdf", output) && ReadTestFile(output).empty(), "empty replacement missing");
+      Check(store.Verify(), "released batch corrupt"); }
     Check(full.substr(0, 512) == before.substr(0, 512) &&
         full.substr(full.size() - 512) == before.substr(before.size() - 512), "batch import crossed HPA bounds");
 }

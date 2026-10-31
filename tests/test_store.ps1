@@ -51,10 +51,10 @@ try {
     $stream = [System.IO.File]::Open($corruptImage, [System.IO.FileMode]::Open,
         [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     try {
-        # Sector 2 is the mkdir record, sector 3 the put record, and sector 4 data.
-        $stream.Position = 4 * 512
+        # This small v2 fixture keeps its metadata inline; file data starts at sector 2.
+        $stream.Position = 2 * 512
         $originalByte = $stream.ReadByte()
-        $stream.Position = 4 * 512
+        $stream.Position = 2 * 512
         $stream.WriteByte($originalByte -bxor 0x5A)
         $stream.Flush()
     }

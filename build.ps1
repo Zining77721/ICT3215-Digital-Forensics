@@ -24,7 +24,7 @@ $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 Push-Location $PSScriptRoot
 try {
-    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.5.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $OutputDirectory
+    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.5.1.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $OutputDirectory
     & cmd.exe /d /c $build
     if ($LASTEXITCODE -ne 0) {
         throw "C++ build failed with exit code $LASTEXITCODE."
@@ -36,6 +36,10 @@ try {
         & cmd.exe /d /c $testBuild
         if ($LASTEXITCODE -ne 0) { throw 'Direct-region test build failed.' }
         Remove-Item -LiteralPath '.\test_direct_store.obj' -ErrorAction SilentlyContinue
+        $allocationBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_store_allocation.cpp /Fe:"{1}\test_store_allocation.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $allocationBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Reusable allocation test build failed.' }
+        Remove-Item -LiteralPath '.\test_store_allocation.obj' -ErrorAction SilentlyContinue
         $inputBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 tests\test_numeric_edit.cpp /Fe:"{1}\test_numeric_edit.exe" /link user32.lib comctl32.lib' -f $vcvars, $TestOutputDirectory
         & cmd.exe /d /c $inputBuild
         if ($LASTEXITCODE -ne 0) { throw 'Numeric input test build failed.' }
@@ -69,7 +73,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'disk_workflow.ps1') -Destination $OutputDirectory -Force
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'export_zip.ps1') -Destination $OutputDirectory -Force
     }
-    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.5.exe"
+    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.5.1.exe"
 }
 finally {
     Pop-Location

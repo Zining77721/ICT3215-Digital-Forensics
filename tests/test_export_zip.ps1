@@ -94,7 +94,7 @@ try {
     Invoke-Store mkdir $corrupt /docs
     Invoke-Store put $corrupt $small /docs/file.txt
     $file=[IO.File]::Open($corrupt,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
-    try { $file.Position=4*512; $original=$file.ReadByte(); $file.Position=4*512; $file.WriteByte($original -bxor 90) }
+    try { $file.Position=2*512; $original=$file.ReadByte(); $file.Position=2*512; $file.WriteByte($original -bxor 90) }
     finally { $file.Dispose() }
     $corruptHash=(Get-FileHash -LiteralPath $corrupt -Algorithm SHA256).Hash
     $existing=Join-Path $testRoot 'keep.zip'

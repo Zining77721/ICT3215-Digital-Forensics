@@ -779,6 +779,8 @@ std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& o
             line = L"HPA size: " + line.substr(sizePrefix.size()) + L" MiB";
         else if (directFailure && line == L"NTH_DIRECT_SESSION_INVALID")
             line = L"HPA editing session ended — reopen HPA files before continuing.";
+        else if (directFailure && line == L"NTH_STORE_REOPEN_REQUIRED")
+            line = L"Storage write interrupted — reopen HPA files and check the committed result before retrying.";
         formatted += line;
         if (carriageReturn) formatted += L'\r';
         if (end == std::wstring::npos) break;
@@ -814,13 +816,26 @@ bool DirectSessionWasLost(const TaskResult& result, const std::wstring& output) 
     return false;
 }
 
-void EndStaleDirectSession() {
+bool StoreWriteNeedsReopen(const TaskResult& result, const std::wstring& output) {
+    if (!result.directSource || result.exitCode == 0 || !result.refreshVault) return false;
+    std::wistringstream lines(output);
+    std::wstring line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line == L"NTH_STORE_REOPEN_REQUIRED") return true;
+    }
+    return false;
+}
+
+void EndStaleDirectSession(bool interruptedWrite = false) {
     g_sessionStale = true;
     SetDirectMode(false);
     ClearVaultUi();
     SetText(g_sessionLabel, L"HPA files closed — reopen required");
-    SetText(g_locationLabel, L"Editing session no longer verified");
-    SetText(g_status, L"Detect and select the reconnected disk, then use Open HPA files");
+    SetText(g_locationLabel, interruptedWrite ? L"Write interrupted — the disk may still be exposed" :
+            L"Editing session no longer verified");
+    SetText(g_status, interruptedWrite ? L"Open HPA files and check the committed result before retrying" :
+            L"Detect and select the reconnected disk, then use Open HPA files");
 }
 
 bool RequireDiskNumber(HWND window, std::wstring& disk) {
@@ -1730,7 +1745,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.5", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.5.1", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2124,9 +2139,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             }
             if (result->exitCode != 0) {
                 const bool sessionLost = DirectSessionWasLost(*result, output);
+                const bool interruptedWrite = StoreWriteNeedsReopen(*result, output);
                 const bool reconnect = output.find(L"NTH_RECONNECT_REQUIRED") != std::wstring::npos;
-                if (sessionLost) {
-                    EndStaleDirectSession();
+                if (sessionLost || interruptedWrite) {
+                    EndStaleDirectSession(interruptedWrite);
                 } else if (g_guided.flow == GuidedFlow::SaveAndHide) {
                     // SET MAX may have succeeded even though Windows verification failed.
                     // Do not keep a direct-edit session open against concealed sectors.
@@ -2147,7 +2163,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     SetText(g_status,L"Reclamation paused - inspect the output; a retry resumes verification and extension");
                 }
                 ResetGuided();
-                MessageBoxW(window, sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
+                MessageBoxW(window, interruptedWrite ? L"A storage write was interrupted and may already have committed.\n\nUse Open HPA files to reload and verify the stored result before retrying. The disk may still be exposed. Do not recreate HPA storage." :
+                    sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
                     reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
                     L"The operation did not complete successfully. Inspect the output panel before continuing.",
                             L"NothingThere", MB_OK | MB_ICONWARNING);
@@ -2230,7 +2247,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.5",
+        L"NothingThere v0.5.1",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
