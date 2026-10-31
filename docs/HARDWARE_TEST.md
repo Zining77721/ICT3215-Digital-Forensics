@@ -1,11 +1,11 @@
-# v0.4 persistent HPA hardware acceptance checklist
+# v0.5 persistent HPA hardware acceptance checklist
 
 Status: the new code builds and has software tests. The direct physical path,
 real NTFS resizing and end-to-end GUI workflow require this separate acceptance
 run. Do not present mocked tests as hardware evidence.
 
 Use the disposable project SATA drive and compatible USB adapter. Close the old
-app. Launch `NothingThereApp-v0.4.exe` as Administrator. Keep the runtime
+app. Launch `NothingThereApp-v0.5.exe` as Administrator. Keep the runtime
 files and generated hpa-state receipts together. Save logs, screenshots and hashes.
 
 ## Baseline
@@ -31,6 +31,59 @@ files and generated hpa-state receipts together. Save logs, screenshots and hash
    the original after every relevant round trip.
 5. Confirm no new `.nth` working file was created. Confirm the current audit log
    has operation results but no text preview contents.
+   Reopen a session containing nested folders. Only root files and collapsed root
+   folders should appear in the Name column. Click arrows to expand/collapse;
+   check child indentation and short names at several depths, including empty
+   folders and identical filenames in different folders. Only arrow clicks should
+   change expansion: name/Type/Bytes clicks select, double-clicks rename, and
+   Left/Right keys must not expand/collapse. Imports/moves into collapsed folders
+   must leave them collapsed. Check recursive Bytes totals for collapsed and
+   expanded folders, empty folders, large files, replacement, deletion and moves.
+   Check
+   selection when collapsing a selected descendant, and expansion after refresh,
+   folder rename and folder move. Closing/reopening must reset expansion.
+   Confirm hidden descendants still count for name collisions, replacement
+   prompts and New Folder numbering. Preview, export, rename, delete and import
+   must target the correct full paths despite the shorter displayed labels.
+   With the app elevated and File Explorer running normally, drop host files of
+   several types onto empty file-list space, then onto a nested folder row, including its
+   Type/Bytes columns. Check root/folder destinations, original filenames (also
+   test spaces and uppercase `.TXT`), automatic refresh and exported SHA-256.
+   Repeat with an existing destination: cancel must preserve it, then confirm
+   replacement. Drop multiple files together and compare all exported hashes.
+   Try a batch whose files individually fit but whose combined padded data and
+   record headers exceed remaining space: no files or replacements should be written.
+   Cancelling a replacement for any file must cancel the complete batch. Repeated
+   Create folder clicks must keep the original selection and destination, including
+   root, nested folders and a selected file's parent. Check the disk selector uses
+   a read-only native edit field aligned with the other input fields.
+   File rows, headers, directories, duplicate names in one batch,
+   a busy operation and a closed session must not start an import. Check Import file
+   opens the picker and imports on selection; cancel must import nothing. Real cross-integrity Explorer delivery needs this manual
+   acceptance check; synthetic Shell drop fixtures do not establish it.
+   Repeat Explorer imports with the app moved away from the screen origin and
+   on a secondary monitor where available. Drops reported with screen coordinates
+   must resolve to the same root/folder targets; headers/outside points must still
+   be refused. Record the Windows display scaling used for this check.
+   Verify queued Explorer drops use the Windows event's screen position even
+   when the Shell payload point is zero or disagrees with the child list. The
+   audit log's `SHELL DROP` line records payload/event coordinates, list bounds
+   and the selected destination/refusal. Include that line if delivery fails.
+   Double-click file and folder rows (also in the Type/Bytes columns). Confirm
+   only the name is editable, Enter saves, Escape cancels, and the parent path
+   stays unchanged. Rename a populated nested folder and verify its children's
+   paths and exported hashes after reopening. Check duplicate/empty names are
+   refused, busy/closed sessions cannot edit, and failed renames retain old rows.
+   Renaming must use the native Windows list-view label editor with `WS_BORDER`.
+   Check typing long names, clicking away to commit, cancellation on
+   tab/session changes, and starting another edit after cancelling one.
+   Drag existing HPA files between folder rows and back to root via empty list
+   space. Test a populated folder move, spaces in names, non-text files, target
+   highlighting and edge scrolling. Escape, right-click, capture loss and drops
+   outside the list must cancel. Same-parent drops must be no-ops; collisions,
+   file/header targets and folder self/descendant moves must be refused. Reopen,
+   verify paths and compare exported hashes; check Explorer imports and inline
+   rename still work. Moves must not create local copies of HPA file contents.
 6. Close & conceal HPA. Require an accepted persistent SET MAX and a receipt
    matching ATA serial, Windows identity, native size and hidden size.
    Require ATA current < native by the exact configured

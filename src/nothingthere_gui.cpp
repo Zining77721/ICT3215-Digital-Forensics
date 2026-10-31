@@ -14,7 +14,9 @@
 #include <cwctype>
 #include <fstream>
 #include <memory>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@ namespace {
 
 constexpr UINT kTaskComplete = WM_APP + 1;
 constexpr UINT kWaitReconnect = WM_APP + 2;
+constexpr UINT_PTR kVaultMoveTimer = 0x4e5448;
 constexpr int kAppIconResource = 101;
 
 enum ControlId {
@@ -34,9 +37,6 @@ enum ControlId {
     ID_DISK = 100,
     ID_SERIAL,
     ID_SIZE,
-    ID_VAULT_PATH,
-    ID_NEW_PATH,
-    ID_LOCAL_FILE,
     ID_OUTPUT,
     ID_STATUS,
     ID_LIST_DISKS = 200,
@@ -52,7 +52,6 @@ enum ControlId {
     ID_EXPORT,
     ID_RENAME,
     ID_DELETE,
-    ID_BROWSE_LOCAL,
     ID_CLEAR_LOG,
     ID_HELP,
     ID_OPEN_HIDDEN,
@@ -88,6 +87,9 @@ struct Task {
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
+    std::wstring selectionAfterChange;
+    std::wstring renamedFrom;
+    bool parseDiskList{};
 };
 
 struct TaskResult {
@@ -97,6 +99,21 @@ struct TaskResult {
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
+    std::wstring selectionAfterChange;
+    std::wstring renamedFrom;
+    bool parseDiskList{};
+};
+
+struct DiskChoice {
+    unsigned int number{};
+    std::wstring label;
+    std::wstring identity;
+};
+
+struct VaultEntry {
+    std::wstring path;
+    std::wstring type;
+    std::wstring size;
 };
 
 HINSTANCE g_instance{};
@@ -108,9 +125,6 @@ HWND g_disk{};
 HWND g_serial{};
 HWND g_size{};
 HWND g_sessionLabel{};
-HWND g_vaultPath{};
-HWND g_newPath{};
-HWND g_localFile{};
 HWND g_output{};
 HWND g_status{};
 HWND g_vaultList{};
@@ -123,10 +137,17 @@ bool g_closePending{};
 bool g_reconnectPending{};
 bool g_sessionStale{};
 std::wstring g_directDisk, g_directSize, g_directSerial;
+std::wstring g_inlineRenamePath;
+std::wstring g_selectionAfterRefresh;
+std::wstring g_vaultMoveSource;
+std::vector<VaultEntry> g_vaultEntries;
+std::map<std::wstring, std::vector<std::size_t>> g_vaultChildren;
+std::set<std::wstring> g_expandedVaultFolders;
 int g_currentTab{};
 std::vector<HWND> g_actionButtons;
 std::vector<HWND> g_pages;
 GuidedState g_guided;
+std::vector<DiskChoice> g_diskChoices;
 
 std::wstring GetText(HWND control) {
     const int length = GetWindowTextLengthW(control);
@@ -140,19 +161,119 @@ void SetText(HWND control, const std::wstring& value) {
     SetWindowTextW(control, value.c_str());
 }
 
+std::wstring SelectedDiskNumber() {
+    const auto selected = SendMessageW(g_disk, CB_GETCURSEL, 0, 0);
+    if (selected == CB_ERR) return {};
+    const auto number = SendMessageW(g_disk, CB_GETITEMDATA, selected, 0);
+    if (number < 0 || number > 63) return {};
+    return std::to_wstring(number);
+}
+
+void AddDiskChoice(const DiskChoice& disk, bool select) {
+    const auto row = SendMessageW(g_disk, CB_ADDSTRING, 0,
+                                  reinterpret_cast<LPARAM>(disk.label.c_str()));
+    if (row == CB_ERR || row == CB_ERRSPACE) return;
+    SendMessageW(g_disk, CB_SETITEMDATA, row, disk.number);
+    g_diskChoices.push_back(disk);
+    if (select) SendMessageW(g_disk, CB_SETCURSEL, row, 0);
+}
+
+std::vector<DiskChoice> ParseDiskChoices(const std::wstring& output) {
+    // Read the three-line records emitted by nothingthere.exe --list. Only
+    // detection results reach this parser, never file previews or ATA output.
+    std::vector<DiskChoice> disks;
+    std::array<bool, 64> seen{};
+    std::wistringstream lines(output);
+    auto readLine = [&](std::wstring& line) {
+        if (!std::getline(lines, line)) return false;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        return true;
+    };
+    std::wstring header, description, serial;
+    const std::wstring prefix = L"PhysicalDrive";
+    while (readLine(header)) {
+        if (header.rfind(prefix, 0) != 0) continue;
+        const auto end = header.find(L"  bus=", prefix.size());
+        if (end == std::wstring::npos) return {};
+        const auto number = header.substr(prefix.size(), end - prefix.size());
+        if (number.empty() || number.size() > 2 ||
+            number.find_first_not_of(L"0123456789") != std::wstring::npos) return {};
+        const auto disk = static_cast<unsigned int>(std::stoi(number));
+        if (disk > 63 || seen[disk]) return {};
+        if (!readLine(description) || description.rfind(L"  vendor=", 0) != 0 ||
+            !readLine(serial) || serial.rfind(L"  serial=", 0) != 0) return {};
+        const auto product = description.find(L"  product=");
+        const auto revision = description.find(L"  revision=", product);
+        if (product == std::wstring::npos || revision == std::wstring::npos) return {};
+        seen[disk] = true;
+        disks.push_back({disk, header + L" | " +
+            description.substr(product + 10, revision - product - 10) + L" | " + serial.substr(2),
+            description + L"\n" + serial});
+    }
+    return disks;
+}
+
+void PopulateDiskChoices(const std::wstring& output) {
+    const auto previous = SelectedDiskNumber();
+    std::wstring identity;
+    for (const auto& disk : g_diskChoices)
+        if (std::to_wstring(disk.number) == previous) identity = disk.identity;
+    const auto disks = ParseDiskChoices(output);
+    SendMessageW(g_disk, CB_RESETCONTENT, 0, 0);
+    g_diskChoices.clear();
+    for (const auto& disk : disks)
+        AddDiskChoice(disk, std::to_wstring(disk.number) == previous &&
+            !identity.empty() && disk.identity == identity);
+    // Re-enumeration can replace or renumber devices. Recheck ATA identity
+    // before starting a new session; recovery keeps its pinned serial.
+    if (!g_direct && !g_closePending && !g_sessionStale) SetText(g_serial, L"");
+}
+
+void SelectWorkflowDisk(unsigned int number) {
+    const auto count = SendMessageW(g_disk, CB_GETCOUNT, 0, 0);
+    for (LRESULT row = 0; row < count; ++row) {
+        if (SendMessageW(g_disk, CB_GETITEMDATA, row, 0) == number) {
+            SendMessageW(g_disk, CB_SETCURSEL, row, 0);
+            return;
+        }
+    }
+    // A workflow can re-identify a reconnected drive under a new number.
+    AddDiskChoice({number, L"PhysicalDrive" + std::to_wstring(number) +
+        L" (verified by disk workflow)", {}}, true);
+}
+
 void FillBytesColumn(HWND list) {
     if (list && Header_GetItemCount(ListView_GetHeader(list)) == 3)
         ListView_SetColumnWidth(list, 2, LVSCW_AUTOSIZE_USEHEADER);
 }
 
+void CancelVaultMove() {
+    g_vaultMoveSource.clear();
+    if (g_vaultList) {
+        KillTimer(g_vaultList, kVaultMoveTimer);
+        ListView_SetItemState(g_vaultList, -1, 0, LVIS_DROPHILITED);
+        if (GetCapture() == g_vaultList) ReleaseCapture();
+    }
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+}
+
+void CancelInlineRename() {
+    g_inlineRenamePath.clear();
+    if (g_vaultList && IsWindow(g_vaultList) && ListView_GetEditControl(g_vaultList))
+        ListView_EditLabel(g_vaultList, -1);
+}
+
 void ClearVaultUi() {
+    CancelVaultMove();
+    CancelInlineRename();
     if (g_vaultList) {
         ListView_DeleteAllItems(g_vaultList);
         FillBytesColumn(g_vaultList);
     }
-    if (g_vaultPath) SetText(g_vaultPath, L"");
-    if (g_newPath) SetText(g_newPath, L"");
-    if (g_localFile) SetText(g_localFile, L"");
+    g_selectionAfterRefresh.clear();
+    g_vaultEntries.clear();
+    g_vaultChildren.clear();
+    g_expandedVaultFolders.clear();
 }
 
 void SetDirectMode(bool active) {
@@ -167,6 +288,8 @@ void SetDirectMode(bool active) {
         ClearVaultUi();
         SetText(g_sessionLabel, L"HPA files open - editing directly on Disk " + g_directDisk);
     } else {
+        CancelVaultMove();
+        CancelInlineRename();
         SetText(g_sessionLabel, L"No HPA files open");
     }
     EnableWindow(g_disk, !active && !g_busy && (!g_closePending || g_reconnectPending || g_sessionStale));
@@ -174,7 +297,7 @@ void SetDirectMode(bool active) {
 }
 
 bool StartsNewConsoleRound(int id) {
-    return id != ID_BROWSE_LOCAL && id != ID_HELP &&
+    return id != ID_IMPORT && id != ID_HELP &&
            id != ID_SETUP_HELP && id != ID_CLEAR_LOG;
 }
 
@@ -290,6 +413,8 @@ void WriteAuditLog(const std::wstring& text) {
 
 void SetBusy(bool busy, const wchar_t* status) {
     g_busy = busy;
+    if (busy) CancelVaultMove();
+    if (busy && !g_inlineRenamePath.empty()) CancelInlineRename();
     for (HWND button : g_actionButtons) EnableWindow(button, !busy);
     EnableWindow(g_disk, !busy && !g_direct && (!g_closePending || g_reconnectPending || g_sessionStale));
     EnableWindow(g_size, !busy && !g_direct && !g_closePending && !g_sessionStale);
@@ -303,6 +428,9 @@ DWORD WINAPI TaskThread(void* parameter) {
     result->parseVaultList = task->parseVaultList;
     result->refreshVault = task->refreshVault;
     result->directSource = task->directSource;
+    result->selectionAfterChange = task->selectionAfterChange;
+    result->renamedFrom = task->renamedFrom;
+    result->parseDiskList = task->parseDiskList;
 
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     HANDLE outputRead = nullptr;
@@ -376,7 +504,9 @@ DWORD WINAPI TaskThread(void* parameter) {
 
 void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& display, const std::string& input = {},
-              bool parseVaultList = false, bool refreshVault = false, bool directSource = false) {
+              bool parseVaultList = false, bool refreshVault = false, bool directSource = false,
+              const std::wstring& selectionAfterChange = {}, bool parseDiskList = false,
+              const std::wstring& renamedFrom = {}) {
     if (g_busy) return;
     AppendLog(L"\r\n> " + display + L"\r\n");
     WriteAuditLog(L"START " + display + L"\r\n");
@@ -388,6 +518,9 @@ void RunAsync(HWND window, const std::wstring& command,
     task->parseVaultList = parseVaultList;
     task->refreshVault = refreshVault;
     task->directSource = directSource;
+    task->selectionAfterChange = selectionAfterChange;
+    task->renamedFrom = renamedFrom;
+    task->parseDiskList = parseDiskList;
     HANDLE thread = CreateThread(nullptr, 0, TaskThread, task.get(), 0, nullptr);
     if (!thread) {
         MessageBoxW(window, L"Could not start the background operation.",
@@ -411,9 +544,9 @@ HWND AddControl(HWND parent, const wchar_t* className, const wchar_t* text,
 }
 
 HWND AddButton(HWND parent, const wchar_t* text, int x, int y, int width,
-               int id, bool dangerous = false) {
+               int id, bool dangerous = false, int height = 32) {
     HWND button = AddControl(parent, L"BUTTON", text,
-                             WS_TABSTOP | BS_PUSHBUTTON | BS_FLAT, x, y, width, 32, id);
+                             WS_TABSTOP | BS_PUSHBUTTON | BS_FLAT, x, y, width, height, id);
     if (dangerous) SetWindowLongPtrW(button, GWLP_USERDATA, 1);
     g_actionButtons.push_back(button);
     return button;
@@ -532,8 +665,32 @@ LRESULT CALLBACK TabSizingProcedure(HWND control, UINT message, WPARAM wParam,
     return result;
 }
 
+void HandleVaultFileDrop(HWND window, HDROP drop);
+void UpdateVaultMove(POINT point);
+void FinishVaultMove(HWND window, POINT point);
+void ScrollVaultMove();
+
 LRESULT CALLBACK FileListSizingProcedure(HWND control, UINT message, WPARAM wParam,
                                          LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+    if (!g_vaultMoveSource.empty()) {
+        const POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        if (message == WM_MOUSEMOVE) { UpdateVaultMove(point); return 0; }
+        if (message == WM_LBUTTONUP) {
+            FinishVaultMove(GetAncestor(control, GA_ROOT), point);
+            return 0;
+        }
+        if (message == WM_TIMER && wParam == kVaultMoveTimer) { ScrollVaultMove(); return 0; }
+        if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED || message == WM_RBUTTONDOWN ||
+            (message == WM_KEYDOWN && wParam == VK_ESCAPE)) {
+            CancelVaultMove();
+            SetText(g_status, L"Move cancelled");
+            return 0;
+        }
+    }
+    if (message == WM_DROPFILES) {
+        HandleVaultFileDrop(GetAncestor(control, GA_ROOT), reinterpret_cast<HDROP>(wParam));
+        return 0;
+    }
     const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
     if (message == WM_SIZE) FillBytesColumn(control);
     if (message == WM_NOTIFY) {
@@ -542,7 +699,10 @@ LRESULT CALLBACK FileListSizingProcedure(HWND control, UINT message, WPARAM wPar
             (notification->code == HDN_ENDTRACKW || notification->code == HDN_ENDTRACKA))
             FillBytesColumn(control);
     }
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(control, FileListSizingProcedure, id);
+    if (message == WM_NCDESTROY) {
+        CancelVaultMove();
+        RemoveWindowSubclass(control, FileListSizingProcedure, id);
+    }
     return result;
 }
 
@@ -660,16 +820,16 @@ void EndStaleDirectSession() {
     ClearVaultUi();
     SetText(g_sessionLabel, L"HPA files closed — reopen required");
     SetText(g_locationLabel, L"Editing session no longer verified");
-    SetText(g_status, L"Re-detect the disk number if reconnected, then use Open HPA files");
+    SetText(g_status, L"Detect and select the reconnected disk, then use Open HPA files");
 }
 
 bool RequireDiskNumber(HWND window, std::wstring& disk) {
-    disk = GetText(g_disk);
-    if (IsUnsignedNumber(disk)) return true;
+    disk = SelectedDiskNumber();
+    if (!disk.empty()) return true;
     MessageBoxW(window,
-        L"Enter only the physical disk number, for example 2.\n\n"
-        L"Use Detect disks and verify the model and size before continuing.",
-        L"Valid disk number required", MB_OK | MB_ICONWARNING);
+        L"Use Detect disks, then select a drive from the disk dropdown.\n\n"
+        L"Verify its model and size before continuing.",
+        L"Select a disk", MB_OK | MB_ICONWARNING);
     SetFocus(g_disk);
     return false;
 }
@@ -704,6 +864,12 @@ std::optional<std::wstring> ChooseFile(HWND window, bool save,
     return std::wstring(path.data());
 }
 
+std::optional<std::wstring> ChooseImportFile(HWND window) {
+    return ChooseFile(window, false, L"Import file", L"All files\0*.*\0Text files (*.txt)\0*.txt\0");
+}
+
+using ImportFilePicker = decltype(&ChooseImportFile);
+
 bool Confirm(HWND window, const wchar_t* title, const std::wstring& message) {
     return MessageBoxW(window, message.c_str(), title,
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
@@ -726,10 +892,536 @@ void RunStore(HWND window, const std::vector<std::wstring>& arguments,
                                     L"--serial", g_directSerial};
     actual.insert(actual.end(), arguments.begin(), arguments.end());
     const auto& operation = arguments.front();
-    const bool changesContents = operation == L"mkdir" || operation == L"put" ||
+    const bool changesContents = operation == L"mkdir" || operation == L"put" || operation == L"put-many" ||
         operation == L"rename" || operation == L"delete";
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
-             display, {}, parseVaultList, changesContents, true);
+             display, {}, parseVaultList, changesContents, true,
+             (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
+             false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
+}
+
+struct DroppedFileImport {
+    std::wstring source;
+    std::wstring destination;
+    bool replacesFile{};
+};
+
+std::wstring VaultRowText(HWND list, int row, int column) {
+    LVITEMW item{};
+    item.mask = LVIF_PARAM;
+    item.iItem = row;
+    if (row < 0 || !ListView_GetItem(list, &item) || item.lParam <= 0 ||
+        static_cast<std::size_t>(item.lParam) > g_vaultEntries.size()) return {};
+    const auto& entry = g_vaultEntries[static_cast<std::size_t>(item.lParam) - 1];
+    return column == 0 ? entry.path : column == 1 ? entry.type : column == 2 ? entry.size : L"";
+}
+
+bool CanRenameInline() {
+    return g_direct && !g_busy && !g_closePending && !g_sessionStale && g_currentTab == 0;
+}
+
+std::wstring SelectedVaultPath() {
+    const int row = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
+    return row < 0 ? L"" : VaultRowText(g_vaultList, row, 0);
+}
+
+std::wstring SelectedVaultDirectory() {
+    const int row = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
+    if (row < 0) return {}; // No selection means the root.
+    const auto path = VaultRowText(g_vaultList, row, 0);
+    if (VaultRowText(g_vaultList, row, 1) == L"DIR") return path;
+    const auto slash = path.find_last_of(L'/');
+    return slash == std::wstring::npos ? L"" : path.substr(0, slash);
+}
+
+std::wstring VaultParent(const std::wstring& path) {
+    const auto slash = path.find_last_of(L'/');
+    return slash == std::wstring::npos ? L"" : path.substr(0, slash);
+}
+
+int FindVaultRow(const std::wstring& path) {
+    for (int row = 0; row < ListView_GetItemCount(g_vaultList); ++row)
+        if (VaultRowText(g_vaultList, row, 0) == path) return row;
+    return -1;
+}
+
+void RenderVaultList(const std::wstring& selectedPath) {
+    const int topRow = ListView_GetTopIndex(g_vaultList);
+    const auto topPath = VaultRowText(g_vaultList, topRow, 0);
+    RECT topBounds{};
+    if (!topPath.empty()) ListView_GetItemRect(g_vaultList, topRow, &topBounds, LVIR_BOUNDS);
+    SendMessageW(g_vaultList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g_vaultList);
+    auto appendChildren = [&](auto& self, const std::wstring& parent, int depth) -> void {
+        const auto children = g_vaultChildren.find(parent);
+        if (children == g_vaultChildren.end()) return;
+        for (const auto index : children->second) {
+            auto& entry = g_vaultEntries[index];
+            auto name = entry.path.substr(entry.path.find_last_of(L'/') + 1);
+            const bool folder = entry.type == L"DIR";
+            const bool expanded = folder && g_expandedVaultFolders.count(entry.path) != 0;
+            LVITEMW item{};
+            item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_INDENT | LVIF_IMAGE;
+            item.iItem = ListView_GetItemCount(g_vaultList);
+            item.pszText = name.data();
+            item.lParam = static_cast<LPARAM>(index + 1);
+            item.iIndent = depth;
+            item.iImage = folder ? (expanded ? 1 : 0) : 2;
+            const int row = ListView_InsertItem(g_vaultList, &item);
+            ListView_SetItemText(g_vaultList, row, 1, entry.type.data());
+            ListView_SetItemText(g_vaultList, row, 2, entry.size.data());
+            if (expanded) self(self, entry.path, depth + 1);
+        }
+    };
+    appendChildren(appendChildren, L"", 0);
+    const int newTop = FindVaultRow(topPath);
+    if (newTop >= 0 && !topPath.empty()) {
+        RECT bounds{};
+        ListView_GetItemRect(g_vaultList, newTop, &bounds, LVIR_BOUNDS);
+        ListView_Scroll(g_vaultList, 0, bounds.top - topBounds.top);
+    }
+    auto visibleSelection = selectedPath;
+    int selected = FindVaultRow(visibleSelection);
+    while (selected < 0 && !visibleSelection.empty()) {
+        visibleSelection = VaultParent(visibleSelection);
+        selected = FindVaultRow(visibleSelection);
+    }
+    if (selected >= 0) {
+        ListView_SetItemState(g_vaultList, selected, LVIS_SELECTED | LVIS_FOCUSED,
+                             LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(g_vaultList, selected, FALSE);
+    }
+    FillBytesColumn(g_vaultList);
+    SendMessageW(g_vaultList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_vaultList, nullptr, TRUE);
+}
+
+void ToggleVaultFolder(int row) {
+    if (!CanRenameInline() || VaultRowText(g_vaultList, row, 1) != L"DIR") return;
+    const auto path = VaultRowText(g_vaultList, row, 0);
+    auto selected = SelectedVaultPath();
+    CancelVaultMove();
+    CancelInlineRename();
+    if (g_expandedVaultFolders.erase(path)) {
+        if (selected.rfind(path + L"/", 0) == 0) selected = path;
+    } else {
+        g_expandedVaultFolders.insert(path);
+    }
+    RenderVaultList(selected);
+}
+
+void RemapExpandedVaultFolders(const std::wstring& oldPath, const std::wstring& newPath) {
+    std::set<std::wstring> folders;
+    for (const auto& path : g_expandedVaultFolders)
+        folders.insert(path == oldPath || path.rfind(oldPath + L"/", 0) == 0 ?
+            newPath + path.substr(oldPath.size()) : path);
+    g_expandedVaultFolders = std::move(folders);
+}
+
+bool RequireVaultSelection(std::wstring& path, bool fileOnly = false) {
+    if (!CanRenameInline()) return false;
+    const int row = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
+    path = SelectedVaultPath();
+    if (!path.empty() && (!fileOnly || VaultRowText(g_vaultList, row, 1) == L"FILE")) return true;
+    SetText(g_status, fileOnly ? L"Select a file in the list first" : L"Select a file or folder in the list first");
+    SetFocus(g_vaultList);
+    return false;
+}
+
+std::wstring NewVaultFolderPath() {
+    const auto directory = SelectedVaultDirectory();
+    for (std::size_t suffix = 1;; ++suffix) {
+        const auto name = suffix == 1 ? L"New Folder" : L"New Folder (" + std::to_wstring(suffix) + L")";
+        const auto path = directory + L"/" + name;
+        bool exists = false;
+        for (const auto& entry : g_vaultEntries) {
+            if (_wcsicmp(entry.path.c_str(), path.c_str()) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) return path;
+    }
+}
+
+std::optional<DroppedFileImport> PrepareVaultFileImport(const std::wstring& source,
+    const std::wstring& directory, std::wstring& error) {
+    error.clear();
+    if (!CanRenameInline()) {
+        error = L"HPA files must be open and idle before importing a file.";
+        return std::nullopt;
+    }
+    const auto slash = source.find_last_of(L"\\/");
+    const auto filename = source.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    const DWORD attributes = GetFileAttributesW(source.c_str());
+    if (filename.empty() || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        error = L"Choose an existing file to import.";
+        return std::nullopt;
+    }
+    DroppedFileImport plan{source, directory + L"/" + filename, false};
+    for (const auto& entry : g_vaultEntries) {
+        if (entry.path != plan.destination) continue;
+        if (entry.type == L"DIR") {
+            error = L"A folder already exists at the destination file path.";
+            return std::nullopt;
+        }
+        plan.replacesFile = true;
+    }
+    return plan;
+}
+
+bool BeginInlineRename(int row) {
+    g_inlineRenamePath.clear();
+    if (!CanRenameInline() || !g_vaultMoveSource.empty() || row < 0 || row >= ListView_GetItemCount(g_vaultList)) return false;
+    const auto path = VaultRowText(g_vaultList, row, 0);
+    const auto slash = path.find_last_of(L'/');
+    HWND edit = ListView_GetEditControl(g_vaultList);
+    if (!edit || slash == std::wstring::npos || slash + 1 == path.size()) return false;
+    g_inlineRenamePath = path;
+    // Windows owns the editor, positioning, keyboard handling and lifetime.
+    SetText(edit, path.substr(slash + 1));
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    // Request a native thin border; leave its layout and painting to Windows.
+    SetWindowLongPtrW(edit, GWL_STYLE, GetWindowLongPtrW(edit, GWL_STYLE) | WS_BORDER);
+    SetWindowPos(edit, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return true;
+}
+
+std::optional<std::wstring> PrepareInlineRename(const std::wstring& original,
+                                               const wchar_t* name, std::wstring& error) {
+    error.clear();
+    if (!name || original.empty()) return std::nullopt; // Escape/cancel.
+    if (!CanRenameInline()) {
+        error = L"Rename cancelled: HPA files must be open and idle.";
+        return std::nullopt;
+    }
+    const std::wstring newName(name);
+    if (newName.empty() || newName == L"." || newName == L".." ||
+        newName.find_first_of(L"/\\") != std::wstring::npos ||
+        std::any_of(newName.begin(), newName.end(), [](wchar_t c) { return c < L' '; }) ||
+        std::all_of(newName.begin(), newName.end(), [](wchar_t c) { return std::iswspace(c) != 0; })) {
+        error = L"Enter a file or folder name without path separators or control characters.";
+        return std::nullopt;
+    }
+    const auto slash = original.find_last_of(L'/');
+    if (slash == std::wstring::npos) return std::nullopt;
+    const auto destination = original.substr(0, slash + 1) + newName;
+    if (destination == original) return std::nullopt;
+    bool sourceExists = false;
+    for (const auto& entry : g_vaultEntries) {
+        const auto& path = entry.path;
+        if (path == destination) {
+            error = L"A file or folder already exists at " + destination + L".";
+            return std::nullopt;
+        }
+        if (path == original) sourceExists = true;
+    }
+    if (!sourceExists) {
+        error = L"The original entry is no longer in the file list. Try again after reopening HPA files.";
+        return std::nullopt;
+    }
+    return destination;
+}
+
+using StoreCommandRunner = decltype(&RunStore);
+
+bool ConfirmVaultFileReplacement(HWND window, const std::wstring& path) {
+    return MessageBoxW(window, (L"Replace the existing HPA file?\n\n" + path).c_str(),
+        L"Replace HPA file", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+
+using ReplacementPrompt = decltype(&ConfirmVaultFileReplacement);
+
+void SubmitVaultFileImports(HWND window, const std::vector<DroppedFileImport>& plans,
+    StoreCommandRunner runStore = RunStore, ReplacementPrompt prompt = ConfirmVaultFileReplacement) {
+    if (!CanRenameInline() || plans.empty()) return;
+    // Finish every replacement decision before submitting the batch. Cancelling
+    // any replacement cancels the whole import, with no backend command started.
+    for (const auto& plan : plans)
+        if (plan.replacesFile && !prompt(window, plan.destination)) return;
+    std::vector<std::wstring> arguments{plans.size() == 1 ? L"put" : L"put-many"};
+    for (const auto& plan : plans) {
+        arguments.push_back(plan.source);
+        arguments.push_back(plan.destination);
+    }
+    SetText(g_output, L"");
+    runStore(window, arguments, plans.size() == 1 ? L"Import file to " + plans.front().destination :
+        L"Import " + std::to_wstring(plans.size()) + L" files", false);
+}
+
+// Empty space targets the root. Hit-test all columns, but exclude headers,
+// scrollbars, file rows and points outside the list's client area.
+std::optional<std::wstring> VaultDropDirectory(POINT point, int& row, std::wstring& error) {
+    RECT client{}, header{};
+    GetClientRect(g_vaultList, &client);
+    GetWindowRect(ListView_GetHeader(g_vaultList), &header);
+    MapWindowPoints(HWND_DESKTOP, g_vaultList, reinterpret_cast<POINT*>(&header), 2);
+    if (!PtInRect(&client, point) || PtInRect(&header, point)) {
+        error = L"Drop onto a folder row or empty space inside the file list.";
+        return std::nullopt;
+    }
+    LVHITTESTINFO hit{};
+    hit.pt = point;
+    row = ListView_SubItemHitTest(g_vaultList, &hit);
+    if (row < 0) return L"";
+    if (VaultRowText(g_vaultList, row, 1) != L"DIR") {
+        error = L"Drop onto a folder row or empty space, rather than a file row.";
+        return std::nullopt;
+    }
+    return VaultRowText(g_vaultList, row, 0);
+}
+
+std::optional<std::wstring> PrepareVaultMove(const std::wstring& source, POINT point,
+                                           std::wstring& error) {
+    error.clear();
+    if (!CanRenameInline()) {
+        error = L"HPA files must be open and idle before moving an entry.";
+        return std::nullopt;
+    }
+    bool found = false, directory = false;
+    for (const auto& entry : g_vaultEntries) {
+        if (entry.path != source) continue;
+        found = true;
+        directory = entry.type == L"DIR";
+        break;
+    }
+    const auto slash = source.find_last_of(L'/');
+    if (!found || slash == std::wstring::npos || slash + 1 == source.size()) {
+        error = L"The original entry is no longer in the file list.";
+        return std::nullopt;
+    }
+    int row = -1;
+    const auto target = VaultDropDirectory(point, row, error);
+    if (!target) return std::nullopt;
+    if (directory && (*target == source || target->rfind(source + L"/", 0) == 0)) {
+        error = L"A folder cannot be moved inside itself or one of its subfolders.";
+        return std::nullopt;
+    }
+    const auto destination = *target + L"/" + source.substr(slash + 1);
+    if (destination == source) return std::nullopt;
+    for (const auto& entry : g_vaultEntries) {
+        if (entry.path == destination) {
+            error = L"A file or folder already exists at " + destination + L".";
+            return std::nullopt;
+        }
+    }
+    return destination;
+}
+
+void UpdateVaultMove(POINT point) {
+    if (g_vaultMoveSource.empty()) return;
+    std::wstring error;
+    const auto destination = PrepareVaultMove(g_vaultMoveSource, point, error);
+    ListView_SetItemState(g_vaultList, -1, 0, LVIS_DROPHILITED);
+    if (destination) {
+        int row = -1;
+        VaultDropDirectory(point, row, error);
+        if (row >= 0) ListView_SetItemState(g_vaultList, row, LVIS_DROPHILITED, LVIS_DROPHILITED);
+        SetText(g_status, L"Move to " + *destination + L" (Escape to cancel)");
+    } else {
+        SetText(g_status, error.empty() ? L"Already in this folder (Escape to cancel)" : error);
+    }
+    SetCursor(LoadCursorW(nullptr, destination ? IDC_SIZEALL : IDC_NO));
+}
+
+bool BeginVaultMove(int row) {
+    CancelVaultMove();
+    if (!CanRenameInline() || row < 0 || row >= ListView_GetItemCount(g_vaultList)) return false;
+    CancelInlineRename();
+    g_vaultMoveSource = VaultRowText(g_vaultList, row, 0);
+    if (g_vaultMoveSource.empty()) return false;
+    SetFocus(g_vaultList);
+    SetCapture(g_vaultList);
+    if (GetCapture() != g_vaultList) { CancelVaultMove(); return false; }
+    SetTimer(g_vaultList, kVaultMoveTimer, 80, nullptr);
+    SetText(g_status, L"Drop onto a folder to move inside it, or empty space to move to root. Escape cancels.");
+    return true;
+}
+
+void ScrollVaultMove() {
+    if (g_vaultMoveSource.empty()) return;
+    POINT point{};
+    GetCursorPos(&point);
+    ScreenToClient(g_vaultList, &point);
+    RECT client{}, header{};
+    GetClientRect(g_vaultList, &client);
+    GetWindowRect(ListView_GetHeader(g_vaultList), &header);
+    MapWindowPoints(HWND_DESKTOP, g_vaultList, reinterpret_cast<POINT*>(&header), 2);
+    if (PtInRect(&client, point) && point.y >= header.bottom) {
+        if (point.y < header.bottom + 18) ListView_Scroll(g_vaultList, 0, -20);
+        else if (point.y > client.bottom - 18) ListView_Scroll(g_vaultList, 0, 20);
+    }
+    UpdateVaultMove(point);
+}
+
+void CompleteVaultMove(HWND window, POINT point, StoreCommandRunner runStore = RunStore) {
+    const auto source = g_vaultMoveSource;
+    CancelVaultMove();
+    if (source.empty()) return;
+    std::wstring error;
+    const auto destination = PrepareVaultMove(source, point, error);
+    if (!destination) {
+        SetText(g_status, error.empty() ? L"Entry is already in that folder" : error);
+        if (!error.empty()) { AppendLog(L"\r\n" + error + L"\r\n"); MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    SetText(g_output, L"");
+    runStore(window, {L"rename", source, *destination}, L"Move " + source + L" to " + *destination, false);
+}
+
+void FinishVaultMove(HWND window, POINT point) { CompleteVaultMove(window, point); }
+
+void EndInlineRename(HWND window, const wchar_t* name, StoreCommandRunner runStore = RunStore) {
+    const auto original = g_inlineRenamePath;
+    g_inlineRenamePath.clear();
+    std::wstring error;
+    const auto destination = PrepareInlineRename(original, name, error);
+    if (!destination) {
+        if (!error.empty()) {
+            AppendLog(L"\r\n" + error + L"\r\n");
+            SetText(g_status, error);
+            MessageBeep(MB_ICONWARNING);
+        }
+        return;
+    }
+    SetText(g_output, L"");
+    runStore(window, {L"rename", original, *destination}, L"Rename " + original + L" to " + *destination, false);
+}
+
+// Consumes the Shell drop handle on every path. Preparing a drop never writes
+// to disk; the normal RunStore path retains identity/bounds checks and refresh.
+std::optional<std::vector<DroppedFileImport>> PrepareVaultFileDrop(HWND list, HDROP drop,
+                                                     std::wstring& error,
+                                                     const std::optional<POINT>& deliveredScreenPoint = std::nullopt) {
+    struct DropCleanup {
+        HDROP handle;
+        ~DropCleanup() { DragFinish(handle); }
+    } cleanup{drop};
+    error.clear();
+    if (g_busy || !g_direct || g_closePending || g_sessionStale || g_currentTab != 0) {
+        error = g_busy ? L"Wait for the current operation to finish before dropping a file." :
+            L"Open HPA files or prepare HPA storage before dropping a file.";
+        return std::nullopt;
+    }
+    const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+    if (count == 0) {
+        error = L"Drop one or more files. Folder drops are not supported.";
+        return std::nullopt;
+    }
+    POINT point{};
+    // The Shell payload may carry an unset (0,0) or parent-relative point.
+    // Real deliveries supply MSG.pt (or a cursor snapshot for sent messages),
+    // captured before file validation or any modal UI. Never guess a folder by
+    // trying multiple coordinate systems until one happens to hit a valid row.
+    bool pointValid = false;
+    if (deliveredScreenPoint) {
+        point = *deliveredScreenPoint;
+        pointValid = ScreenToClient(list, &point) != FALSE;
+    } else {
+        const bool clientCoordinates = DragQueryPoint(drop, &point) != FALSE;
+        pointValid = clientCoordinates || ScreenToClient(list, &point) != FALSE;
+    }
+    if (!pointValid) {
+        error = L"Could not locate the dropped file in the file list.";
+        return std::nullopt;
+    }
+    RECT client{};
+    GetClientRect(list, &client);
+    RECT header{};
+    GetWindowRect(ListView_GetHeader(list), &header);
+    MapWindowPoints(HWND_DESKTOP, list, reinterpret_cast<POINT*>(&header), 2);
+    if (!PtInRect(&client, point) || PtInRect(&header, point)) {
+        error = L"Drop the file onto a folder row or empty space in the file list.";
+        return std::nullopt;
+    }
+    LVHITTESTINFO hit{};
+    hit.pt = point;
+    const int row = ListView_SubItemHitTest(list, &hit);
+    std::wstring directory;
+    if (row >= 0) {
+        if (VaultRowText(list, row, 1) != L"DIR") {
+            error = L"Drop onto a folder row or empty space, rather than a file row.";
+            return std::nullopt;
+        }
+        directory = VaultRowText(list, row, 0);
+    }
+    std::vector<DroppedFileImport> plans;
+    for (UINT index = 0; index < count; ++index) {
+        const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+        std::wstring source(static_cast<std::size_t>(length) + 1, L'\0');
+        if (!length || DragQueryFileW(drop, index, source.data(), length + 1) != length) {
+            error = L"Could not read a dropped file path. No files imported.";
+            return std::nullopt;
+        }
+        source.resize(length);
+        const auto plan = PrepareVaultFileImport(source, directory, error);
+        if (!plan) return std::nullopt;
+        for (const auto& previous : plans) {
+            if (_wcsicmp(previous.destination.c_str(), plan->destination.c_str()) == 0) {
+                error = L"Two dropped files have the same destination name. No files imported.";
+                return std::nullopt;
+            }
+        }
+        plans.push_back(*plan);
+    }
+    return plans;
+}
+
+void ImportVaultFileDrop(HWND window, HDROP drop, const std::optional<POINT>& screenPoint,
+                         const wchar_t* pointSource, StoreCommandRunner runStore = RunStore) {
+    POINT payloadPoint{};
+    const bool payloadClient = DragQueryPoint(drop, &payloadPoint) != FALSE;
+    RECT listBounds{};
+    GetWindowRect(g_vaultList, &listBounds);
+    std::wstring error;
+    const auto plan = PrepareVaultFileDrop(g_vaultList, drop, error, screenPoint);
+    std::wostringstream diagnostic;
+    diagnostic << L"SHELL DROP: payload=(" << payloadPoint.x << L"," << payloadPoint.y
+        << L") " << (payloadClient ? L"client" : L"screen") << L"; position source=" << pointSource;
+    if (screenPoint) diagnostic << L"; screen=(" << screenPoint->x << L"," << screenPoint->y << L")";
+    diagnostic << L"; list screen bounds=(" << listBounds.left << L"," << listBounds.top
+        << L"," << listBounds.right << L"," << listBounds.bottom << L"); "
+        << (plan ? L"files=" + std::to_wstring(plan->size()) + L"; first destination=" + plan->front().destination :
+                   L"refused=" + error) << L"\r\n";
+    WriteAuditLog(diagnostic.str());
+    if (!plan) {
+        MessageBoxW(window, error.c_str(), L"Import dropped files", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SubmitVaultFileImports(window, *plan, runStore);
+}
+
+void HandleVaultFileDrop(HWND window, HDROP drop) {
+    // Sent messages and nested modal pumps do not pass through our MSG loop.
+    // Snapshot immediately, before file I/O or dialogs can move/delay the cursor.
+    POINT screenPoint{};
+    const bool available = GetCursorPos(&screenPoint) != FALSE;
+    ImportVaultFileDrop(window, drop, available ? std::optional<POINT>(screenPoint) : std::nullopt,
+                       available ? L"delivery cursor" : L"payload fallback");
+}
+
+void DispatchGuiMessage(const MSG& message, StoreCommandRunner runStore = RunStore) {
+    if (message.message == WM_DROPFILES && message.hwnd == g_vaultList) {
+        // MSG.pt is the screen position when Windows posted this event, so later
+        // mouse motion does not retarget a queued drop to another folder.
+        ImportVaultFileDrop(GetAncestor(message.hwnd, GA_ROOT),
+            reinterpret_cast<HDROP>(message.wParam), message.pt, L"queued event", runStore);
+        return;
+    }
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+}
+
+bool EnableVaultFileDrops(HWND list) {
+    // Explorer is normally unelevated, while this app requires Administrator.
+    // Allow only Shell drop messages on this list, never process-wide messages.
+    constexpr UINT kCopyGlobalData = 0x0049; // Shell's global-memory drop transport.
+    for (UINT message : {static_cast<UINT>(WM_DROPFILES), static_cast<UINT>(WM_COPYDATA), kCopyGlobalData}) {
+        if (!ChangeWindowMessageFilterEx(list, message, MSGFLT_ALLOW, nullptr)) return false;
+    }
+    DragAcceptFiles(list, TRUE);
+    return true;
 }
 
 std::wstring OfflineCommand(const std::wstring& disk) {
@@ -818,7 +1510,7 @@ void CaptureWorkflowDiskNumber(const std::wstring& output) {
         if (!number.empty() && number.back() == L'\r') number.pop_back();
         if (number.empty() || number.size()>2 || number.find_first_not_of(L"0123456789") != std::wstring::npos) continue;
         if (std::stoi(number)>63) continue;
-        SetText(g_disk,number);
+        SelectWorkflowDisk(static_cast<unsigned int>(std::stoi(number)));
         g_directDisk=number;
         g_guided.disk=number;
     }
@@ -835,37 +1527,57 @@ void UpdateModeStatus(const std::wstring& output) {
 }
 
 void PopulateVaultList(const std::wstring& output) {
-    const auto selectedPath = GetText(g_vaultPath);
+    CancelVaultMove();
+    CancelInlineRename();
+    const auto selectedPath = g_selectionAfterRefresh.empty() ? SelectedVaultPath() : g_selectionAfterRefresh;
+    g_selectionAfterRefresh.clear();
+    // Item data refers into this complete snapshot, including collapsed contents.
+    // Capture the selection before replacing it; rows only show the basename.
     ListView_DeleteAllItems(g_vaultList);
+    g_vaultEntries.clear();
+    g_vaultChildren.clear();
     std::wistringstream lines(output);
     std::wstring line;
-    int row = 0;
+    std::set<std::wstring> directories;
     while (std::getline(lines, line)) {
         if (line.rfind(L"DIR", 0) != 0 && line.rfind(L"FILE", 0) != 0) continue;
         std::wistringstream fields(line);
         std::wstring type;
         std::wstring size;
         std::wstring path;
-        fields >> type >> size >> path;
-        if (path.empty()) continue;
-        LVITEMW item{};
-        item.mask = LVIF_TEXT;
-        item.iItem = row;
-        item.pszText = path.data();
-        const int inserted = ListView_InsertItem(g_vaultList, &item);
-        ListView_SetItemText(g_vaultList, inserted, 1, type.data());
-        ListView_SetItemText(g_vaultList, inserted, 2, size.data());
-        if (path == selectedPath) {
-            ListView_SetItemState(g_vaultList, inserted, LVIS_SELECTED | LVIS_FOCUSED,
-                                 LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_EnsureVisible(g_vaultList, inserted, FALSE);
-        }
-        ++row;
+        fields >> type >> size;
+        std::getline(fields >> std::ws, path);
+        if (!path.empty() && path.back() == L'\r') path.pop_back();
+        if ((type != L"DIR" && type != L"FILE") || path.size() < 2 || path.front() != L'/') continue;
+        if (type == L"DIR") directories.insert(path);
+        g_vaultChildren[VaultParent(path)].push_back(g_vaultEntries.size());
+        g_vaultEntries.push_back({path, type, size});
     }
-    FillBytesColumn(g_vaultList);
+    for (auto folder = g_expandedVaultFolders.begin(); folder != g_expandedVaultFolders.end();) {
+        if (!directories.count(*folder)) folder = g_expandedVaultFolders.erase(folder);
+        else ++folder;
+    }
+    // Sum each live file into every ancestor, including collapsed folders.
+    // Directory records themselves contribute no payload bytes.
+    std::map<std::wstring, std::uint64_t> folderBytes;
+    for (const auto& directory : directories) folderBytes[directory] = 0;
+    for (const auto& entry : g_vaultEntries) {
+        if (entry.type != L"FILE") continue;
+        std::uint64_t bytes{};
+        std::wistringstream(entry.size) >> bytes;
+        for (auto parent = VaultParent(entry.path); !parent.empty(); parent = VaultParent(parent)) {
+            const auto folder = folderBytes.find(parent);
+            if (folder != folderBytes.end()) folder->second += bytes;
+        }
+    }
+    for (auto& entry : g_vaultEntries)
+        if (entry.type == L"DIR") entry.size = std::to_wstring(folderBytes[entry.path]);
+    RenderVaultList(selectedPath);
 }
 
-void HandleCommand(HWND window, int id) {
+void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
+                   ReplacementPrompt prompt = ConfirmVaultFileReplacement,
+                   ImportFilePicker pickImportFile = ChooseImportFile) {
     if (g_busy) return;
     if ((g_direct || g_closePending || g_sessionStale) && (id == ID_NEW_VAULT || (g_direct && id == ID_OPEN_HIDDEN) || id == ID_PLAN ||
         id == ID_CREATE_HPA || id == ID_ONLINE)) {
@@ -880,10 +1592,11 @@ void HandleCommand(HWND window, int id) {
         return;
     }
     if (StartsNewConsoleRound(id) && g_output) SetText(g_output, L"");
-    std::wstring disk, serial, size, vaultPath, newPath, local;
+    std::wstring disk, serial, size, vaultPath;
     switch (id) {
         case ID_LIST_DISKS:
-            RunHardware(window, {L"--list"}, L"List physical disks");
+            RunAsync(window, BuildCommand(ToolPath(L"nothingthere.exe"), {L"--list"}),
+                L"List physical disks", {}, false, false, false, {}, true);
             break;
         case ID_ATA_TEST:
             if (RequireDiskNumber(window, disk))
@@ -921,12 +1634,6 @@ void HandleCommand(HWND window, int id) {
                 RunWorkflow(window, L"Destroy", disk, size, serial);
             }
             break;
-        case ID_BROWSE_LOCAL: {
-            const auto selected = ChooseFile(window, false, L"Select file to import",
-                L"All files\0*.*\0Text files (*.txt)\0*.txt\0");
-            if (selected) SetText(g_localFile, *selected);
-            break;
-        }
         case ID_NEW_VAULT:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Prepare HPA storage",
@@ -936,26 +1643,34 @@ void HandleCommand(HWND window, int id) {
             }
             break;
         case ID_VERIFY_VAULT:
-            RunStore(window, {L"verify"}, L"Verify stored files");
+            runStore(window, {L"verify"}, L"Verify stored files", false);
             break;
         case ID_PREVIEW_TEXT:
-            if (Require(window, g_vaultPath, L"the selected file path", vaultPath))
-                RunStore(window, {L"show", vaultPath}, L"View concealed text file " + vaultPath);
+            if (RequireVaultSelection(vaultPath, true))
+                runStore(window, {L"show", vaultPath}, L"View concealed text file " + vaultPath, false);
             break;
         case ID_MKDIR:
-            if (Require(window, g_vaultPath, L"the new folder path", vaultPath))
-                RunStore(window, {L"mkdir", vaultPath}, L"Create directory " + vaultPath);
+            if (CanRenameInline()) {
+                vaultPath = NewVaultFolderPath();
+                runStore(window, {L"mkdir", vaultPath}, L"Create directory " + vaultPath, false);
+            }
             break;
-        case ID_IMPORT:
-            if (Require(window, g_localFile, L"the source file", local) &&
-                Require(window, g_vaultPath, L"the destination HPA file path", vaultPath))
-                RunStore(window, {L"put", local, vaultPath}, L"Import file to " + vaultPath);
+        case ID_IMPORT: {
+            if (!CanRenameInline()) break;
+            const auto directory = SelectedVaultDirectory();
+            const auto selected = pickImportFile(window);
+            if (!selected) break;
+            std::wstring error;
+            const auto plan = PrepareVaultFileImport(*selected, directory, error);
+            if (plan) SubmitVaultFileImports(window, {*plan}, runStore, prompt);
+            else { SetText(g_status, error); MessageBeep(MB_ICONWARNING); }
             break;
+        }
         case ID_EXPORT:
-            if (Require(window, g_vaultPath, L"the source HPA file path", vaultPath)) {
+            if (RequireVaultSelection(vaultPath, true)) {
                 const auto selected = ChooseFile(window, true, L"Export HPA file",
                     L"All files\0*.*\0Text files (*.txt)\0*.txt\0");
-                if (selected) RunStore(window, {L"get", vaultPath, *selected}, L"Export " + vaultPath);
+                if (selected) runStore(window, {L"get", vaultPath, *selected}, L"Export " + vaultPath, false);
             }
             break;
         case ID_EXPORT_ZIP: {
@@ -970,15 +1685,22 @@ void HandleCommand(HWND window, int id) {
             }
             break;
         }
-        case ID_RENAME:
-            if (Require(window, g_vaultPath, L"the current HPA file path", vaultPath) &&
-                Require(window, g_newPath, L"the new path", newPath))
-                RunStore(window, {L"rename", vaultPath, newPath}, L"Rename " + vaultPath + L" to " + newPath);
+        case ID_RENAME: {
+            if (!CanRenameInline()) break;
+            const int selected = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
+            SetFocus(g_vaultList);
+            if (selected < 0) {
+                SetText(g_status, L"Select a file or folder in the list to rename");
+                break;
+            }
+            ListView_EnsureVisible(g_vaultList, selected, FALSE);
+            ListView_EditLabel(g_vaultList, selected);
             break;
+        }
         case ID_DELETE:
-            if (Require(window, g_vaultPath, L"the HPA path", vaultPath) &&
+            if (RequireVaultSelection(vaultPath) &&
                 Confirm(window, L"Delete HPA entry", L"Delete " + vaultPath + L" from the HPA filesystem?"))
-                RunStore(window, {L"delete", vaultPath}, L"Delete " + vaultPath);
+                runStore(window, {L"delete", vaultPath}, L"Delete " + vaultPath, false);
             break;
         case ID_OPEN_HIDDEN:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
@@ -1000,14 +1722,15 @@ void HandleCommand(HWND window, int id) {
             break;
         case ID_HELP:
             MessageBoxW(window,
-                L"1. Detect the disk, enter its number, run Test ATA and choose a size.\n"
+                L"1. Detect disks, select a drive, run Test ATA and choose a size.\n"
                 L"2. Plan / shrink check reports whether NTFS can provide the required space.\n"
                 L"3. Prepare HPA storage shrinks NTFS if needed and opens direct editing.\n"
                 L"4. Import and manage files under HPA Storage. Changes are saved immediately and the list updates automatically.\n"
+                L"   Drop files onto a folder row to import inside it, or empty list space to import at the root. The whole batch must fit. Existing files require replacement confirmation.\n"
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.4", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.5", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -1024,6 +1747,63 @@ void HandleCommand(HWND window, int id) {
     }
 }
 
+
+HIMAGELIST CreateVaultFolderImages() {
+    HIMAGELIST images = ImageList_Create(16, 16, ILC_COLOR24 | ILC_MASK, 3, 0);
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 16, 16);
+    const auto oldBitmap = SelectObject(dc, bitmap);
+    const COLORREF transparent = RGB(255, 0, 255);
+    HBRUSH background = CreateSolidBrush(transparent);
+    HBRUSH arrow = CreateSolidBrush(GetSysColor(COLOR_WINDOWTEXT));
+    HPEN pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_WINDOWTEXT));
+    const auto oldBrush = SelectObject(dc, arrow);
+    const auto oldPen = SelectObject(dc, pen);
+    RECT bounds{0, 0, 16, 16};
+    for (int image = 0; image < 3; ++image) {
+        FillRect(dc, &bounds, background);
+        if (image < 2) {
+            POINT collapsed[3]{{5, 3}, {5, 13}, {11, 8}};
+            POINT expanded[3]{{3, 5}, {13, 5}, {8, 11}};
+            Polygon(dc, image == 0 ? collapsed : expanded, 3);
+        }
+        SelectObject(dc, oldBitmap);
+        ImageList_AddMasked(images, bitmap, transparent);
+        SelectObject(dc, bitmap);
+    }
+    SelectObject(dc, oldPen); SelectObject(dc, oldBrush); SelectObject(dc, oldBitmap);
+    DeleteObject(pen); DeleteObject(arrow); DeleteObject(background); DeleteObject(bitmap);
+    DeleteDC(dc); ReleaseDC(nullptr, screen);
+    return images; // The list view owns this image list.
+}
+
+LRESULT CALLBACK FlatDiskSelectorProcedure(HWND control, UINT message, WPARAM wParam,
+                                           LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(control, FlatDiskSelectorProcedure, id);
+        return DefSubclassProc(control, message, wParam, lParam);
+    }
+    if (message != WM_PAINT && message != WM_PRINT && message != WM_PRINTCLIENT)
+        return DefSubclassProc(control, message, wParam, lParam);
+
+    PAINTSTRUCT paint{};
+    const bool beginPaint = message == WM_PAINT && !wParam;
+    HDC dc = beginPaint ? BeginPaint(control, &paint) : reinterpret_cast<HDC>(wParam);
+    if (!dc) return DefSubclassProc(control, message, wParam, lParam);
+    RECT bounds{};
+    GetClientRect(control, &bounds);
+    const int saved = SaveDC(dc);
+    // Let Windows draw the contents, excluding its two-pixel recessed edge.
+    IntersectClipRect(dc, 2, 2, bounds.right - 2, bounds.bottom - 2);
+    const auto result = DefSubclassProc(control, message, reinterpret_cast<WPARAM>(dc), lParam);
+    RestoreDC(dc, saved);
+    FrameRect(dc, &bounds, GetSysColorBrush(IsWindowEnabled(control) ? COLOR_WINDOWFRAME : COLOR_GRAYTEXT));
+    InflateRect(&bounds, -1, -1);
+    FrameRect(dc, &bounds, GetSysColorBrush(COLOR_3DFACE));
+    if (beginPaint) EndPaint(control, &paint);
+    return result;
+}
 
 void CreateTaskInterface(HWND window) {
     g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1050,14 +1830,27 @@ void CreateTaskInterface(HWND window) {
 
     AddControl(window, L"BUTTON", L"Disk && HPA Settings", BS_GROUPBOX,
                18, 78, 1180, 110);
-    AddControl(window, L"STATIC", L"Disk number", SS_LEFT, 36, 108, 92, 20);
-    g_disk = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-                        130, 104, 58, 27, ID_DISK);
-    HWND detect = AddButton(window, L"1  Detect disks", 202, 101, 150, ID_LIST_DISKS);
-    HWND test = AddButton(window, L"2  Test ATA", 364, 101, 135, ID_ATA_TEST);
-    AddControl(window, L"STATIC", L"ATA serial (automatic)", SS_LEFT, 518, 108, 170, 20);
+    AddControl(window, L"STATIC", L"Disk", SS_LEFT, 36, 108, 50, 20);
+    g_disk = AddControl(window, WC_COMBOBOXW, L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+                        90, 104, 300, 230, ID_DISK);
+    SetWindowSubclass(g_disk, FlatDiskSelectorProcedure, 1, 0);
+    // Use the native edit portion, like the neighbouring input fields, but
+    // keep it read-only so only detected disks can be selected.
+    COMBOBOXINFO diskInfo{sizeof(diskInfo)};
+    if (GetComboBoxInfo(g_disk, &diskInfo)) {
+        SendMessageW(diskInfo.hwndItem, EM_SETREADONLY, TRUE, 0);
+        SendMessageW(diskInfo.hwndItem, EM_SETCUEBANNER, TRUE,
+            reinterpret_cast<LPARAM>(L"Detect disks, then select a drive"));
+    }
+    SendMessageW(g_disk, CB_SETDROPPEDWIDTH, 1000, 0);
+    SendMessageW(g_disk, CB_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(L"Detect disks, then select a drive"));
+    // Set this after the dropdown width, which resets the native field sizing.
+    SendMessageW(g_disk, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 21);
+    HWND detect = AddButton(window, L"1  Detect disks", 402, 101, 130, ID_LIST_DISKS);
+    HWND test = AddButton(window, L"2  Test ATA", 544, 101, 110, ID_ATA_TEST);
+    AddControl(window, L"STATIC", L"ATA serial", SS_LEFT, 670, 108, 75, 20);
     g_serial = AddControl(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP |
-                          ES_READONLY, 690, 104, 305, 27, ID_SERIAL);
+                          ES_READONLY, 750, 104, 245, 27, ID_SERIAL);
     AddControl(window, L"STATIC", L"HPA size", SS_LEFT, 1010, 108, 93, 20);
     g_size = AddControl(window, L"EDIT", L"64", WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
                         1105, 104, 55, 27, ID_SIZE);
@@ -1072,13 +1865,14 @@ void CreateTaskInterface(HWND window) {
     g_sessionLabel = AddControl(window, L"STATIC",
         L"No HPA files open", SS_LEFT,
         36, 151, 1125, 22);
-    AddTip(detect, L"Lists physical disks. Match the reader name and capacity; never guess the disk number.");
+    AddTip(detect, L"Populates the disk dropdown. Select the drive by its model, capacity and connection type.");
+    AddTip(g_disk, L"Choose a detected disk. Expand the dropdown to see its model, capacity, bus and reported serial.");
     AddTip(test, L"Sends read-only ATA IDENTIFY and native-capacity queries. A PASS fills the ATA serial field.");
     AddTip(help, L"Explains where concealed bytes live, how to open them, and what File Explorer can see.");
 
     g_tabs = AddControl(window, WC_TABCONTROLW, L"",
         WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH | TCS_OWNERDRAWFIXED,
-        18, 198, 1180, 420, ID_TABS, WS_EX_CONTROLPARENT);
+        18, 198, 1180, 374, ID_TABS, WS_EX_CONTROLPARENT);
     SetWindowSubclass(g_tabs, TabSizingProcedure, 1, 0);
     const std::array<const wchar_t*, 2> tabNames{
         L"HPA Storage", L"Disk Tools"};
@@ -1090,7 +1884,7 @@ void CreateTaskInterface(HWND window) {
     }
     SizeTabHeaders();
 
-    RECT pageRect{10, 42, 1168, 407};
+    RECT pageRect{10, 42, 1168, 372};
     for (int index = 0; index < static_cast<int>(tabNames.size()); ++index) {
         HWND page = AddControl(g_tabs, L"STATIC", L"", SS_LEFT,
             pageRect.left, pageRect.top, pageRect.right - pageRect.left,
@@ -1108,14 +1902,16 @@ void CreateTaskInterface(HWND window) {
     AddTallButton(vault, L"VERIFY STORED FILES", 910, 20, 217, ID_VERIFY_VAULT);
 
     g_vaultList = AddControl(vault, WC_LISTVIEWW, L"",
-        WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+        WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | WS_TABSTOP,
         25, 82, 650, 238, 0);
     SetWindowSubclass(g_vaultList, FileListSizingProcedure, 1, 0);
+    ListView_SetImageList(g_vaultList, CreateVaultFolderImages(), LVSIL_SMALL);
+    AddTip(g_vaultList, L"Click folder arrows to expand or collapse. Double-click a name to rename. Drag onto a folder to move, or empty space to move to root. Drop files from Explorer to import.");
     ListView_SetExtendedListViewStyle(g_vaultList,
         LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
     LVCOLUMNW column{};
     column.mask = LVCF_TEXT | LVCF_WIDTH;
-    column.pszText = const_cast<wchar_t*>(L"Hidden path");
+    column.pszText = const_cast<wchar_t*>(L"Name");
     column.cx = 395;
     ListView_InsertColumn(g_vaultList, 0, &column);
     column.pszText = const_cast<wchar_t*>(L"Type");
@@ -1126,28 +1922,20 @@ void CreateTaskInterface(HWND window) {
     ListView_InsertColumn(g_vaultList, 2, &column);
     FillBytesColumn(g_vaultList);
 
-    AddControl(vault, L"STATIC", L"Hidden path", SS_LEFT, 695, 85, 95, 20);
-    g_vaultPath = AddControl(vault, L"EDIT", L"/documents/known.txt",
-        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 81, 335, 27,
-        ID_VAULT_PATH);
-    AddControl(vault, L"STATIC", L"New path", SS_LEFT, 695, 120, 95, 20);
-    g_newPath = AddControl(vault, L"EDIT", L"/documents/renamed.txt",
-        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 116, 335, 27,
-        ID_NEW_PATH);
-    AddControl(vault, L"STATIC", L"Source file", SS_LEFT, 695, 155, 95, 20);
-    g_localFile = AddControl(vault, L"EDIT", L"",
-        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 792, 151, 215, 27,
-        ID_LOCAL_FILE);
-    AddButton(vault, L"Browse…", 1017, 148, 110, ID_BROWSE_LOCAL);
-
-    AddButton(vault, L"View selected .txt", 695, 189, 432, ID_PREVIEW_TEXT);
-    AddButton(vault, L"Create folder", 695, 225, 135, ID_MKDIR);
-    AddButton(vault, L"Import / replace", 840, 225, 137, ID_IMPORT);
-    AddButton(vault, L"Export copy", 987, 225, 140, ID_EXPORT);
-    HWND exportZip = AddButton(vault, L"Export all as ZIP", 695, 269, 432, ID_EXPORT_ZIP);
+    constexpr int firstActionRow = 82;
+    constexpr int actionButtonHeight = 52;
+    constexpr int actionRowStep = 62; // Four 52-pixel rows and three 10-pixel gaps fill the 238-pixel list.
+    HWND createFolder = AddButton(vault, L"Create folder", 695, firstActionRow, 211, ID_MKDIR, false, actionButtonHeight);
+    HWND import = AddButton(vault, L"Import file", 916, firstActionRow, 211, ID_IMPORT, false, actionButtonHeight);
+    AddTip(createFolder, L"Creates New Folder (or a numbered name) in the selected folder or selected file's parent; no selection uses the root.");
+    AddTip(import, L"Choose a file to import into the selected folder or selected file's parent; no selection uses the root. Existing files require replacement confirmation.");
+    HWND rename = AddButton(vault, L"Rename", 695, firstActionRow + actionRowStep, 211, ID_RENAME, false, actionButtonHeight);
+    AddTip(rename, L"Select a file or folder in the list, then rename it using the native Windows editor.");
+    AddButton(vault, L"Delete", 916, firstActionRow + actionRowStep, 211, ID_DELETE, true, actionButtonHeight);
+    AddButton(vault, L"View selected .txt", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
+    AddButton(vault, L"Export copy", 695, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT, false, actionButtonHeight);
+    HWND exportZip = AddButton(vault, L"Export all as ZIP", 916, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT_ZIP, false, actionButtonHeight);
     AddTip(exportZip, L"Exports all current files and folders, including empty folders, to one compressed ZIP archive.");
-    AddButton(vault, L"Rename", 25, 330, 150, ID_RENAME);
-    AddButton(vault, L"Delete", 185, 330, 150, ID_DELETE, true);
 
     // Disk Tools contains capacity planning and recovery controls.
     HWND advanced = g_pages[1];
@@ -1171,19 +1959,21 @@ void CreateTaskInterface(HWND window) {
 
     g_locationLabel = AddControl(window, L"STATIC",
         L"No active HPA storage",
-        SS_LEFT, 24, 621, 1165, 22);
+        SS_LEFT, 24, 575, 1165, 22);
 
     AddControl(window, L"BUTTON", L"Console", BS_GROUPBOX,
-               18, 646, 1180, 252);
-    HWND clear = AddButton(window, L"Clear", 1070, 666, 105, ID_CLEAR_LOG);
+               18, 600, 1180, 298);
+    HWND clear = AddButton(window, L"Clear", 1070, 620, 105, ID_CLEAR_LOG);
     g_output = AddControl(window, L"EDIT",
         L"",
         WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-        36, 700, 1140, 178, ID_OUTPUT);
+        36, 654, 1140, 224, ID_OUTPUT);
     AddTip(clear, L"Clears only this on-screen console. nothingthere-gui.log is preserved.");
     g_status = AddControl(window, L"STATIC",
         L"Ready", SS_LEFT,
         22, 910, 1160, 25, ID_STATUS);
+    if (!EnableVaultFileDrops(g_vaultList))
+        AppendLog(L"File drops could not be enabled. Use Import file instead.\r\n");
 }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
@@ -1213,7 +2003,12 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             return DefWindowProcW(window, message, wParam, lParam);
         }
         case WM_COMMAND:
-            if (HIWORD(wParam) == BN_CLICKED) {
+            if (LOWORD(wParam) == ID_DISK && HIWORD(wParam) == CBN_SELCHANGE) {
+                if (!g_busy && !g_direct && !g_closePending && !g_sessionStale) {
+                    SetText(g_serial, L"");
+                    SetText(g_status, L"Disk selected — use Test ATA to check its identity");
+                }
+            } else if (HIWORD(wParam) == BN_CLICKED) {
                 HandleCommand(window, LOWORD(wParam));
             }
             return 0;
@@ -1223,22 +2018,44 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 notification->code == TCN_SELCHANGE) {
                 const int selectedTab = TabCtrl_GetCurSel(g_tabs);
                 if (g_currentTab == 0 && selectedTab != 0) {
+                    CancelVaultMove();
+                    CancelInlineRename();
                     SetText(g_output, L"");
-                    SetText(g_vaultPath, L"");
-                    SetText(g_newPath, L"");
-                    SetText(g_localFile, L"");
+                    ListView_SetItemState(g_vaultList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    g_selectionAfterRefresh.clear();
                 }
                 g_currentTab = selectedTab;
                 ShowTabPage(selectedTab);
                 InvalidateRect(g_tabs, nullptr, TRUE);
             } else if (notification && notification->hwndFrom == g_vaultList &&
+                notification->code == LVN_BEGINDRAG) {
+                const auto* drag = reinterpret_cast<const NMLISTVIEW*>(lParam);
+                BeginVaultMove(drag->iItem);
+            } else if (notification && notification->hwndFrom == g_vaultList &&
+                notification->code == LVN_BEGINLABELEDITW) {
+                const auto* edit = reinterpret_cast<const NMLVDISPINFOW*>(lParam);
+                return BeginInlineRename(edit->item.iItem) ? FALSE : TRUE;
+            } else if (notification && notification->hwndFrom == g_vaultList &&
+                notification->code == LVN_ENDLABELEDITW) {
+                const auto* edit = reinterpret_cast<const NMLVDISPINFOW*>(lParam);
+                EndInlineRename(window, edit->item.pszText);
+                // The backend refresh supplies the full path after success.
+                return FALSE;
+            } else if (notification && notification->hwndFrom == g_vaultList &&
                 (notification->code == NM_CLICK || notification->code == NM_DBLCLK)) {
-                const int selected = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
-                if (selected >= 0) {
-                    std::array<wchar_t, 512> path{};
-                    ListView_GetItemText(g_vaultList, selected, 0, path.data(),
-                                         static_cast<int>(path.size()));
-                    SetText(g_vaultPath, path.data());
+                const auto* click = reinterpret_cast<const NMITEMACTIVATE*>(lParam);
+                const int selected = click->iItem;
+                RECT arrow{};
+                // Subitem hit-test flags can describe the whole first cell.
+                // Only the actual image rectangle is an expansion target.
+                const bool folderArrow = selected >= 0 && VaultRowText(g_vaultList, selected, 1) == L"DIR" &&
+                    ListView_GetItemRect(g_vaultList, selected, &arrow, LVIR_ICON) &&
+                    PtInRect(&arrow, click->ptAction);
+                if (folderArrow) {
+                    if (notification->code == NM_CLICK) ToggleVaultFolder(selected);
+                } else if (notification->code == NM_DBLCLK && selected >= 0 && CanRenameInline()) {
+                    SetFocus(g_vaultList);
+                    ListView_EditLabel(g_vaultList, selected);
                 }
             }
             return 0;
@@ -1260,6 +2077,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             std::unique_ptr<TaskResult> result(
                 reinterpret_cast<TaskResult*>(lParam));
             std::wstring output = Utf8ToWide(result->output);
+            if (result->parseDiskList)
+                PopulateDiskChoices(result->exitCode == 0 ? output : L"");
             if (result->exitCode == 0 && g_guided.flow == GuidedFlow::OpenHidden &&
                 g_guided.stage == 1 && !CaptureOpenVaultSize(*result, output)) {
                 result->exitCode = 1;
@@ -1281,8 +2100,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             if (result->exitCode == 0 && !g_direct) UpdateModeStatus(output);
             if (result->parseVaultList && result->exitCode == 0)
                 PopulateVaultList(output);
-            if (result->parseVaultList && result->exitCode != 0 && g_vaultList)
-                ListView_DeleteAllItems(g_vaultList);
+            if (result->parseVaultList && result->exitCode != 0 && g_vaultList) {
+                ClearVaultUi();
+            }
             AppendLog(FormatConsoleOutput(*result, output));
             const std::wstring conclusion = L"\r\n[exit code " +
                 std::to_wstring(result->exitCode) + L"]\r\n";
@@ -1292,6 +2112,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                  L"Text preview omitted from audit log.\r\n" : output) + conclusion);
             SetBusy(false, result->exitCode == 0 ? L"Completed successfully" :
                                                    L"Operation failed — inspect output");
+            if (result->parseDiskList && result->exitCode == 0)
+                SetText(g_status, g_diskChoices.empty() ?
+                    L"No disks detected — inspect the output, then try Detect disks again" :
+                    g_direct ? L"Disk list updated — the open HPA session remains locked to its drive" :
+                    L"Select a disk from the dropdown, then use Test ATA");
             if (result->exitCode == 0 &&
                 result->display.find(L"View concealed text file") != std::wstring::npos) {
                 SetText(g_status,
@@ -1309,11 +2134,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     g_reconnectPending = reconnect || output.find(L"persistent SET MAX per power cycle") != std::wstring::npos;
                     SetDirectMode(false);
                     ClearVaultUi();
-                    SetText(g_sessionLabel, reconnect ? L"Persistent setting accepted - reconnect drive power, re-detect disk number, then retry Close & conceal HPA" :
+                    SetText(g_sessionLabel, reconnect ? L"Persistent setting accepted - reconnect drive power, detect and select the disk, then retry Close & conceal HPA" :
                         L"Close incomplete - retry Close & conceal HPA, or Open HPA files to inspect");
                     SetText(g_locationLabel, reconnect ? L"RECONNECT REQUIRED - persistent command accepted; Windows capacity not yet verified. Disk offline." :
                         L"CONCEALMENT NOT VERIFIED - disk left offline where identity was verified. See results below.");
-                    SetText(g_status, reconnect ? L"Reconnect the drive, check its disk number, then retry Close & conceal HPA" :
+                    SetText(g_status, reconnect ? L"Reconnect the drive, detect and select it, then retry Close & conceal HPA" :
                         L"Close incomplete - inspect the output before proceeding");
                 } else if (g_guided.flow == GuidedFlow::DestroyAndExtend &&
                     output.find(L"NTH_RECLAIM_PENDING") != std::wstring::npos) {
@@ -1322,13 +2147,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     SetText(g_status,L"Reclamation paused - inspect the output; a retry resumes verification and extension");
                 }
                 ResetGuided();
-                MessageBoxW(window, sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks to check its current number, then select Open HPA files and retry. Do not recreate HPA storage." :
-                    reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks to check its current number, and retry the same operation. Do not recreate HPA storage." :
+                MessageBoxW(window, sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
+                    reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
                     L"The operation did not complete successfully. Inspect the output panel before continuing.",
                             L"NothingThere", MB_OK | MB_ICONWARNING);
             } else if (g_guided.flow != GuidedFlow::None) {
                 ContinueGuided(window);
             } else if (result->refreshVault) {
+                if (!result->renamedFrom.empty())
+                    RemapExpandedVaultFolders(result->renamedFrom, result->selectionAfterChange);
+                g_selectionAfterRefresh = result->selectionAfterChange;
                 // Keep refresh inside the serial task chain: no timer, polling or
                 // overlapping disk access, and never refresh after a failed change.
                 RunStore(window, {L"list"}, L"Update HPA file list", true);
@@ -1336,6 +2164,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_CLOSE:
+            CancelInlineRename();
             if (g_busy) {
                 MessageBoxW(window, L"Wait for the current operation to finish before closing.",
                             L"NothingThere", MB_OK | MB_ICONINFORMATION);
@@ -1350,6 +2179,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            CancelInlineRename();
             if (g_font) DeleteObject(g_font);
             if (g_titleFont) DeleteObject(g_titleFont);
             if (g_buttonFont) DeleteObject(g_buttonFont);
@@ -1400,7 +2230,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.4",
+        L"NothingThere v0.5",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
@@ -1415,8 +2245,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        DispatchGuiMessage(message);
     }
     return static_cast<int>(message.wParam);
 }

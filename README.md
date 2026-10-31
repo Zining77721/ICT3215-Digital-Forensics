@@ -1,4 +1,7 @@
-# NothingThere v0.4 - persistent HPA storage
+# NothingThere v0.5 - persistent HPA storage
+
+Version 0.5 adds expandable folders with recursive byte totals, native inline
+renaming, selection-based file actions and batch drag-and-drop imports.
 
 This build replaces volatile concealment with a saved non-volatile HPA boundary,
 temporary ATA exposure for editing, and explicit permanent removal during destruction.
@@ -12,13 +15,13 @@ From this directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.4.exe
+.\NothingThereApp-v0.5.exe
 ```
 
 The build needs Visual Studio C++ tools and the Windows SDK. It produces a
-self-contained C++ runtime build in this directory; keep `NothingThereApp-v0.4.exe`,
+self-contained C++ runtime build in this directory; keep `NothingThereApp-v0.5.exe`,
 `nothingthere.exe`, `nothingthere-store.exe`, `disk_workflow.ps1` and `export_zip.ps1` together.
-The current application launcher is `NothingThereApp-v0.4.exe`; obsolete builds are removed.
+The current application launcher is `NothingThereApp-v0.5.exe`; obsolete builds are removed.
 Sources are in `src/`, while compiled tests go in `tests/bin/`.
 Generated `hpa-state-*.json` receipts stay alongside the application.
 The GUI requires Administrator access. Resizing requires Windows Storage
@@ -51,7 +54,9 @@ NTFS partition on an MBR disk. GPT, dynamic, multi-partition, boot/system and
 encrypted layouts are refused. RAW disks can hold a vault, but this build does
 not create or format a normal Windows volume on them.
 
-1. **Detect disks**, enter the physical disk number, then **Test ATA**. Check
+1. **Detect disks**, select a drive from the disk dropdown, then **Test ATA**. The
+   dropdown shows each drive's number, connection type, capacity, model and
+   reported serial. No drive is selected automatically on the first scan. Check
    the model, capacity and serial; the ATA serial fills automatically.
 2. Enter **HPA size** in whole MiB. Under **Disk Tools**, select
    **Plan / shrink check**. It queries Windows' minimum supported NTFS size
@@ -69,6 +74,52 @@ not create or format a normal Windows volume on them.
    offline. Successful edits are written immediately; there is no unsaved copy.
    The file list refreshes automatically after creation, import/replacement,
    folder creation, rename and deletion; there is no Refresh button.
+   The **Name** column shows a folder tree with indented children and short names.
+   Opening HPA files initially shows only root entries, with folders collapsed.
+   Only clicking a folder's arrow expands or collapses it. Clicking its name
+   selects it; double-clicking starts renaming. Expansion is retained during edits,
+   including folder renames and moves, and resets when the session closes.
+   Importing or moving into a collapsed folder leaves it collapsed.
+   Each folder's **Bytes** value totals its files recursively, including files in
+   collapsed subfolders. Empty folders show zero; file rows show their own sizes.
+   File actions still use the full stored path, including for collapsed contents.
+   **Create folder** makes **New Folder**, then **New Folder (2)**, **New Folder (3)**,
+   and so on if the name is occupied. With no selection, it creates the folder at
+   the root. Selecting a folder creates it inside that folder; selecting a file
+   creates it in the file's parent folder. Numbering is local to that destination
+   and skips names occupied by either files or folders.
+   **Import file** opens the file picker and imports the chosen file using its
+   original filename and the same selection rules for its destination. Select the
+   destination before clicking Import file. Cancelling the picker imports nothing.
+   An existing file requires replacement confirmation;
+   a folder with that name is refused. Creating folders keeps the current selection,
+   so consecutive clicks create numbered siblings in the same destination.
+   Click empty list space to clear the selection when you want to create or import
+   at the root.
+   You can also drop one or more files of any type from File Explorer onto the file list.
+   Drop onto a folder row (in any column) to import inside that folder, or onto
+   empty list space to import at the root, using the original filename. File rows
+   and the column header are not drop targets. Existing destination files require
+   replacement confirmation. Every replacement decision finishes before importing;
+   cancelling one cancels the entire batch. The backend checks the combined space
+   required for every file, including metadata and sector padding, before writing.
+   If the batch does not fit, none are imported. Duplicate destination names,
+   missing sources and directories are refused for the entire batch. Drops require
+   an open, idle editing session. Hardware I/O failures during writing can still
+   interrupt an import; the capacity check does not provide crash-atomic batch writes.
+   Double-click a file or folder row, or select it and click **Rename**, to rename
+   it in the native Windows editor.
+   Edit just the name,
+   then press Enter to save or Escape to cancel; its parent folder stays the same.
+   A folder rename also updates the paths of its contents. Existing destination
+   names are refused, and the list updates only after the rename succeeds.
+   Drag an existing file or folder within the list onto a folder row to move it
+   inside, or onto empty space to move it to the root. Internal moves work for
+   every stored file type and keep the original name; folder contents move with
+   their folder. The target folder highlights while dragging, and hovering at
+   the list's top/bottom scrolls it. Escape, right-click or dropping outside the
+   list cancels. Existing destinations and moving a folder into itself or its
+   descendants are refused; dropping into the current parent makes no change.
    **Export copy** exports the selected file. **Export all as ZIP** asks for a
    destination and exports all current files and directories, including empty
    directories and empty files, into one compressed archive with the same folder
@@ -322,7 +373,7 @@ The GUI contains HPA Storage and Disk Tools. HPA storage preparation lives
 on HPA Storage alongside opening, editing and closing. The top status reports whether a direct HPA editing session is open. Closing and concealing also
 brings the normal NTFS volume online; there is no separate Normal disk tab.
 Local-image selection, creation, writing and recovery controls are removed from
-the GUI. The source-file Browse button and per-file Import/Export remain.
+the GUI. Import file opens a picker and imports immediately; per-file export remains.
 
 Image commands remain available in the CLI for software tests and explicit
 recovery work. Direct mode locks the target fields until the vault is closed.

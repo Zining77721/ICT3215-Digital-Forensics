@@ -73,6 +73,22 @@ try {
     Invoke-Store delete $image /documents
     Invoke-Store verify $image
 
+    $batchImage = Join-Path $testRoot 'batch.nth'
+    $batchSource = Join-Path $testRoot 'batch.bin'
+    Invoke-Store create $batchImage 1
+    $batchBefore = (Get-FileHash -LiteralPath $batchImage).Hash
+    [IO.File]::WriteAllBytes($batchSource, [byte[]]::new(600000))
+    & $StoreExe put-many $batchImage $batchSource /first.bin $batchSource /second.pdf
+    if ($LASTEXITCODE -eq 0 -or (Get-FileHash -LiteralPath $batchImage).Hash -ne $batchBefore) {
+        throw 'Oversized batch was accepted or partially written.'
+    }
+    Invoke-Store put-many $batchImage $source /first.bin $source /second.pdf
+    Invoke-Store get $batchImage /first.bin $exported
+    if ((Get-FileHash -LiteralPath $exported).Hash -ne $sourceHash) { throw 'First batch file changed.' }
+    Invoke-Store get $batchImage /second.pdf $exported
+    if ((Get-FileHash -LiteralPath $exported).Hash -ne $sourceHash) { throw 'Second batch file changed.' }
+    Invoke-Store verify $batchImage
+
     Write-Host "ALL STORE TESTS PASSED - SHA-256 $sourceHash"
 }
 finally {

@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -345,38 +346,69 @@ public:
     }
 
     bool Put(const std::string& source, const std::string& rawPath) {
-        const auto path = NormalizePath(rawPath);
-        if (!path) return BadPath();
-        if (!DirectoryExists(ParentPath(*path))) return false;
-        if (nodes_.count(*path) && nodes_[*path].directory) {
-            std::cerr << "A directory already exists at that path.\n";
-            return false;
+        return PutMany({{source, rawPath}});
+    }
+
+    bool PutMany(const std::vector<std::pair<std::string, std::string>>& files) {
+        if (files.empty() || super_.nextFreeSector > super_.totalSectors) return false;
+        struct PendingPut {
+            std::string path;
+            std::ifstream input;
+            std::size_t size{};
+            std::vector<std::uint8_t> data;
+        };
+        std::vector<PendingPut> pending;
+        std::set<std::string> destinations;
+        auto remaining = super_.totalSectors - super_.nextFreeSector;
+        // The store stays exclusively open throughout this preflight and import.
+        // Include a header and sector padding for every file, even replacements.
+        for (const auto& file : files) {
+            const auto path = NormalizePath(file.second);
+            if (!path) return BadPath();
+            if (!DirectoryExists(ParentPath(*path))) return false;
+            if (!destinations.insert(*path).second || (nodes_.count(*path) && nodes_[*path].directory)) {
+                std::cerr << "Duplicate destination or a directory exists at the file path. No files imported.\n";
+                return false;
+            }
+            PendingPut item;
+            item.path = *path;
+            item.input.open(file.first, std::ios::binary | std::ios::ate);
+            if (!item.input) {
+                std::cerr << "Cannot open source file. No files imported.\n";
+                return false;
+            }
+            const auto length = item.input.tellg();
+            if (length < 0 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::size_t>::max()) {
+                std::cerr << "Source file is too large. No files imported.\n";
+                return false;
+            }
+            const auto sectors = 1 + (static_cast<std::uint64_t>(length) + kSectorSize - 1) / kSectorSize;
+            if (sectors > remaining) {
+                std::cerr << "NothingThere store is full. The complete import does not fit; no files imported.\n";
+                return false;
+            }
+            remaining -= sectors;
+            item.size = static_cast<std::size_t>(length);
+            pending.push_back(std::move(item));
         }
-        std::ifstream input(source, std::ios::binary | std::ios::ate);
-        if (!input) {
-            std::cerr << "Cannot open source file.\n";
-            return false;
+        // Read every source before starting any writes, so an unreadable later
+        // source cannot leave only the earlier files imported.
+        for (auto& item : pending) {
+            item.data.resize(item.size);
+            item.input.seekg(0);
+            if (!item.input || (!item.data.empty() && !item.input.read(
+                reinterpret_cast<char*>(item.data.data()), static_cast<std::streamsize>(item.size)))) {
+                std::cerr << "Could not read the complete source file. No files imported.\n";
+                return false;
+            }
         }
-        const auto length = input.tellg();
-        if (length < 0 || static_cast<std::uint64_t>(length) >
-                              std::numeric_limits<std::size_t>::max()) {
-            std::cerr << "Source file is too large.\n";
-            return false;
+        for (const auto& item : pending) {
+            const auto sector = super_.nextFreeSector;
+            if (!Append(RecordType::Put, item.path, item.data)) return false;
+            nodes_[item.path] = Node{false, sector + 1, static_cast<std::uint64_t>(item.size),
+                                    Crc32(item.data.data(), item.size), Now()};
+            std::cout << "Stored " << item.size << " bytes at " << item.path << "\n";
         }
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(length));
-        input.seekg(0);
-        if (!data.empty() &&
-            !input.read(reinterpret_cast<char*>(data.data()),
-                        static_cast<std::streamsize>(data.size()))) {
-            std::cerr << "Could not read the complete source file.\n";
-            return false;
-        }
-        const auto recordSector = super_.nextFreeSector;
-        if (!Append(RecordType::Put, *path, data)) return false;
-        nodes_[*path] = Node{false, recordSector + 1,
-                             static_cast<std::uint64_t>(data.size()),
-                             Crc32(data.data(), data.size()), Now()};
-        std::cout << "Stored " << data.size() << " bytes at " << *path << "\n";
         return true;
     }
 
@@ -741,12 +773,13 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere custom filesystem v0.4\n\n"
+    std::cout << "NothingThere custom filesystem v0.5\n\n"
               << "Direct: --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
               << "  " << executable << " mkdir IMAGE /PATH\n"
               << "  " << executable << " put IMAGE SOURCE_FILE /STORE/PATH\n"
+              << "  " << executable << " put-many IMAGE SOURCE_FILE /STORE/PATH [SOURCE_FILE /STORE/PATH ...]\n"
               << "  " << executable << " get IMAGE /STORE/PATH OUTPUT_FILE\n"
               << "  " << executable << " show IMAGE /STORE/PATH\n"
               << "  " << executable << " delete IMAGE /STORE/PATH\n"
@@ -803,6 +836,11 @@ int main(int argc, char** argv) {
         return store.ExportStream(GetStdHandle(STD_OUTPUT_HANDLE)) ? 0 : 3;
     if (command == "mkdir" && argc == 4) return store.Mkdir(argv[3]) ? 0 : 3;
     if (command == "put" && argc == 5) return store.Put(argv[3], argv[4]) ? 0 : 3;
+    if (command == "put-many" && argc >= 5 && (argc - 3) % 2 == 0) {
+        std::vector<std::pair<std::string, std::string>> files;
+        for (int i = 3; i < argc; i += 2) files.emplace_back(argv[i], argv[i + 1]);
+        return store.PutMany(files) ? 0 : 3;
+    }
     if (command == "get" && argc == 5) return store.Get(argv[3], argv[4]) ? 0 : 3;
     if (command == "show" && argc == 4) return store.ShowText(argv[3]) ? 0 : 3;
     if (command == "delete" && argc == 4) return store.Delete(argv[3]) ? 0 : 3;

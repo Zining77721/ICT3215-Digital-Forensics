@@ -1,4 +1,4 @@
-> Historical v0.3 reference. For the current v0.4 workflow, see ../README.md.
+> Historical v0.3 reference. For the current v0.5 workflow, see ../README.md.
 
 # NothingThere v0.3 — guided Windows HPA vault prototype
 
