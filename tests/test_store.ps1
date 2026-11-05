@@ -67,6 +67,34 @@ try {
     }
     Write-Host 'CORRUPTION TEST PASSED - modified file data was rejected'
 
+    $editorHeader = (& $StoreExe edit-text $image /documents/known.txt | Select-String '^NTH_EDIT_TEXT (\d+) (\d+)$')
+    if ($LASTEXITCODE -ne 0 -or !$editorHeader) { throw 'Missing verified editor response.' }
+    $originalCrc = $editorHeader.Matches[0].Groups[1].Value
+    $draft = [Text.Encoding]::UTF8.GetBytes("Edited text`nwithout trailing newline")
+    function Save-TestDraft([string]$crc, [int]$length, [byte[]]$bytes) {
+        $info = [Diagnostics.ProcessStartInfo]::new($StoreExe, ('save-text "{0}" /documents/known.txt {1} {2}' -f $image,$crc,$length))
+        $info.UseShellExecute = $false
+        $info.RedirectStandardInput = $true
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+            $process.StandardInput.BaseStream.Close()
+            $process.WaitForExit()
+            return $process.ExitCode
+        } finally { $process.Dispose() }
+    }
+    if ((Save-TestDraft $originalCrc ($draft.Length + 1) $draft) -eq 0) { throw 'Truncated draft published.' }
+    if ((Save-TestDraft $originalCrc $draft.Length $draft) -ne 0) { throw 'Verified edit did not save.' }
+    if ((Save-TestDraft $originalCrc 0 ([byte[]]@())) -eq 0) { throw 'Stale edit replaced a newer version.' }
+    Invoke-Store get $image /documents/known.txt $exported
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exported)) -ne [Convert]::ToBase64String($draft)) {
+        throw 'Edited content did not round-trip byte for byte.'
+    }
+    $newHeader = (& $StoreExe edit-text $image /documents/known.txt | Select-String '^NTH_EDIT_TEXT (\d+) (\d+)$')
+    if ((Save-TestDraft $newHeader.Matches[0].Groups[1].Value 0 ([byte[]]@())) -ne 0) { throw 'Saving empty text failed.' }
+    Invoke-Store get $image /documents/known.txt $exported
+    if ((Get-Item -LiteralPath $exported).Length -ne 0) { throw 'Empty edit did not replace the file.' }
+
     Invoke-Store rename $image /documents/known.txt /documents/renamed.txt
     Invoke-Store verify $image
     Invoke-Store delete $image /documents/renamed.txt

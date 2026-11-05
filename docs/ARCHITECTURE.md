@@ -141,9 +141,12 @@ User preview text and path diagnostics are kept separate from workflow markers.
 
 ### Source and write failures
 
-An opening refusal or exact-line `NTH_DIRECT_SESSION_INVALID` marker ends a stale
-direct session. The GUI clears its rows, retains identity/size, permits disk-number
-correction and requires verified reopening before more file access.
+The physical source guard adds `NTH_SESSION_NEEDS_OPEN` when Windows reports the
+USB data disk online or ATA reports the session's original concealed boundary.
+The GUI can then run a guarded Open once before submitting the pending operation
+again. Open checks the pinned serial, Windows identity, native capacity and
+reserved size and verifies the store. Other invalid-session refusals, failed
+verification and a second refusal end the session and require manual reopening.
 
 An exact-line `NTH_STORE_REOPEN_REQUIRED` marker on a failed mutation reports an
 uncertain commit. The GUI clears stale rows and asks the user to reopen and inspect

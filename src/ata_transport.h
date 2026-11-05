@@ -175,15 +175,19 @@ std::optional<STORAGE_BUS_TYPE> QueryBusType(HANDLE device) {
     return reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer.data())->BusType;
 }
 
-bool IsDiskOffline(HANDLE device) {
+std::optional<bool> QueryDiskOffline(HANDLE device) {
     GET_DISK_ATTRIBUTES attributes{};
     attributes.Version = sizeof(attributes);
     DWORD returned = 0;
     if (!DeviceIoControl(device, IOCTL_DISK_GET_DISK_ATTRIBUTES, nullptr, 0,
                          &attributes, sizeof(attributes), &returned, nullptr)) {
-        return false;
+        return std::nullopt;
     }
     return (attributes.Attributes & DISK_ATTRIBUTE_OFFLINE) != 0;
+}
+
+bool IsDiskOffline(HANDLE device) {
+    return QueryDiskOffline(device).value_or(false);
 }
 
 bool IsWindowsSystemDisk(unsigned int diskNumber) {

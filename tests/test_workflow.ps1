@@ -197,6 +197,12 @@ Assert-True (@($script:events | Where-Object { $_ -match '^(resize|offline|creat
 Assert-True ((Get-ShrinkTarget 60GB 512 1MB (60GB-1MB) 1GB) -eq (60GB-514MB)) 'Wrong aligned target/gap'
 
 Reset-Fixture
+$script:part.IsActive = $true
+Expect-Failure { Run-Workflow 'Create' } 'Disk 1 partition 1 is marked active in the MBR'
+Assert-True $script:disk.IsOffline 'Rejected Create did not leave the disk offline'
+Assert-True (@($script:events | Where-Object { $_ -like 'resize:*' -or $_ -eq 'create-direct' }).Count -eq 0) 'Active partition rejection reached resize or storage creation'
+
+Reset-Fixture
 $script:minimum=60GB-100MB
 Expect-Failure { Run-Workflow 'Plan' } 'Insufficient shrinkable'
 Assert-True (@($script:events | Where-Object { $_ -match '^(resize|offline|create-direct)' }).Count -eq 0) 'Refused plan mutated disk'
@@ -250,6 +256,28 @@ Run-Workflow 'Open'
 Assert-True $script:disk.IsOffline 'Open did not leave disk offline'
 Assert-True ($script:events.Contains('verify-direct')) 'Open did not verify physical filesystem'
 Assert-True (@($script:events | Where-Object { $_ -like 'resize:*' }).Count -eq 0) 'Open resized partition'
+
+# The adapter has restored the closed boundary and Windows put the disk online.
+$key = Get-SessionTarget 'fixture' $script:native 512
+$script:current = $script:native - 512MB
+$script:disk.IsOffline = $false
+$script:events.Clear()
+$resumed = @(Invoke-VaultWorkflow Open 1 512 'ATA-FIXTURE' $true $false $key 6>&1)
+Assert-True (($resumed -join "`n") -match "(?m)^NTH_SESSION_TARGET $key\r?$") 'Resume did not return the verified original target'
+Assert-True ($script:disk.IsOffline -and $script:current -eq $script:native -and $script:events.Contains('verify-direct')) 'Resume did not verify the reopened store'
+foreach ($reason in @('identity','capacity','size','closed','boundary')) {
+    Reset-Fixture
+    $size = 512
+    switch ($reason) {
+        'identity' { $script:disk.UniqueId = 'new-device' }
+        'capacity' { $script:native += 1MB; $script:current = $script:native }
+        'size' { $size = 64 }
+        'closed' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 512 'Hidden' }
+        'boundary' { $script:current -= 64MB }
+    }
+    Expect-Failure { Invoke-VaultWorkflow Open 1 $size 'ATA-FIXTURE' $true $false $key } 'Session recovery refused|does not match the active HPA'
+    Assert-True (@($script:events | Where-Object { $_ -match '^(offline:|backend:--restore-native|verify-direct)' }).Count -eq 0) "Unsafe resume touched disk: $reason"
+}
 
 # Open derives its bounds from ATA, regardless of the creation field (including
 # blank/zero GUI input). Verification and subsequent Close must use that size.

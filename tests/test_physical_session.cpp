@@ -16,7 +16,7 @@ HANDLE WINAPI FixtureCreate(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWOR
 BOOL WINAPI FixtureClose(HANDLE) { ++closes; return TRUE; }
 std::optional<STORAGE_BUS_TYPE> FixtureBus(HANDLE) { return BusTypeUsb; }
 bool FixtureSystem(unsigned) { return false; }
-bool FixtureOffline(HANDLE) { return fixtureOffline; }
+std::optional<bool> FixtureOffline(HANDLE) { return fixtureOffline; }
 bool FixtureIdentify(HANDLE,std::array<UCHAR,kIdentifySize>& data) {
     data.fill(0);
     data[120] = static_cast<UCHAR>(fixtureCurrent);
@@ -46,7 +46,7 @@ void Check(bool condition,const char* message) { if (!condition) throw std::runt
 #define CloseHandle FixtureClose
 #define QueryBusType FixtureBus
 #define IsWindowsSystemDisk FixtureSystem
-#define IsDiskOffline FixtureOffline
+#define QueryDiskOffline FixtureOffline
 #define RunIdentify FixtureIdentify
 #define QueryCredibleNativeSectors FixtureNative
 #define QueryDiskLayout FixtureLayout
@@ -55,7 +55,7 @@ void Check(bool condition,const char* message) { if (!condition) throw std::runt
 #undef CloseHandle
 #undef QueryBusType
 #undef IsWindowsSystemDisk
-#undef IsDiskOffline
+#undef QueryDiskOffline
 #undef RunIdentify
 #undef QueryCredibleNativeSectors
 #undef QueryDiskLayout
@@ -73,6 +73,7 @@ int main() {
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,"concealed source was accepted");
         Check(layoutQueries == 0,"concealed source reached region access");
         Check(diagnostics.str().find("NTH_DIRECT_SESSION_INVALID") != std::string::npos &&
+              diagnostics.str().find("NTH_SESSION_NEEDS_OPEN") != std::string::npos &&
               diagnostics.str().find("ATA current sectors: 6144") != std::string::npos &&
               diagnostics.str().find("Use Open HPA files again") != std::string::npos,"concealment refusal lacked recovery diagnostics");
         fixtureCurrent = 8192;
@@ -85,8 +86,10 @@ int main() {
         fixtureFeature = true; fixtureSerial = false; nativeQueries = 0; diagnostics.str("");
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE && nativeQueries == 0,"changed serial reached capacity/region access");
         Check(diagnostics.str().find("NTH_DIRECT_SESSION_INVALID") != std::string::npos,"identity failure did not invalidate source session");
+        Check(diagnostics.str().find("NTH_SESSION_NEEDS_OPEN") == std::string::npos,"serial mismatch authorized recovery");
         fixtureSerial = true; fixtureOffline = false;
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,"online source accepted");
+        Check(diagnostics.str().find("NTH_SESSION_NEEDS_OPEN") != std::string::npos,"online disk lacked recovery marker");
         fixtureOffline = true; partitionEnd = 7000 * 512;
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,"overlapping partition accepted");
         Check(closes == 7,"source guard leaked an opened handle");

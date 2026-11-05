@@ -7,6 +7,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +31,7 @@ constexpr std::uint32_t kSectorSize = 512;
 constexpr std::uint32_t kLegacyVersion = 1;
 constexpr std::uint32_t kVersion = 2;
 constexpr std::uint64_t kFirstRecordSector = 2;
+constexpr std::size_t kMaxTextBytes = 1024 * 1024;
 
 #pragma pack(push, 1)
 struct Superblock {
@@ -548,7 +551,7 @@ public:
         return write(done.data(), done.size());
     }
 
-    bool ShowText(const std::string& rawPath) {
+    bool ShowText(const std::string& rawPath, bool forEditor = false) {
         const auto path = NormalizePath(rawPath);
         if (!path) return BadPath();
         const auto found = nodes_.find(*path);
@@ -556,8 +559,7 @@ public:
             std::cerr << "File does not exist.\n";
             return false;
         }
-        constexpr std::uint64_t kMaximumPreviewBytes = 1024ULL * 1024ULL;
-        if (found->second.dataSize > kMaximumPreviewBytes) {
+        if (found->second.dataSize > kMaxTextBytes) {
             std::cerr << "Text preview is limited to 1 MiB. Export the file instead.\n";
             return false;
         }
@@ -569,6 +571,13 @@ public:
                          "Export it instead.\n";
             return false;
         }
+        if (forEditor) {
+            std::cout.flush();
+            if (_setmode(_fileno(stdout), _O_BINARY) == -1) return false;
+            std::cout << "\nNTH_EDIT_TEXT " << found->second.dataCrc32 << " " << data.size() << "\n";
+            if (!data.empty()) std::cout.write(reinterpret_cast<const char*>(data.data()), data.size());
+            return static_cast<bool>(std::cout.flush());
+        }
         std::cout << "TEXT PREVIEW: " << *path << " (" << data.size()
                   << " bytes; CRC-32 verified)\n"
                   << "--------------------\n";
@@ -579,6 +588,23 @@ public:
         if (data.empty() || data.back() != '\n') std::cout << "\n";
         std::cout << "--------------------\nEND TEXT PREVIEW\n";
         return true;
+    }
+
+    bool SaveText(const std::string& rawPath, const std::string& originalCrc,
+                  const std::vector<std::uint8_t>& data) {
+        const auto path = NormalizePath(rawPath);
+        if (!path) return BadPath();
+        const auto found = nodes_.find(*path);
+        if (found == nodes_.end() || found->second.directory ||
+            originalCrc != std::to_string(found->second.dataCrc32) || found->second.dataSize > kMaxTextBytes) {
+            std::cerr << "The original file changed. Reopen it before saving.\n";
+            return false;
+        }
+        std::vector<std::uint8_t> original;
+        if (!ReadNodeData(found->second, original, true)) return false;
+        auto updated = nodes_;
+        updated[*path] = Node{false, 0, data.size(), Crc32(data.data(), data.size()), Now(), {}};
+        return Commit(std::move(updated), {{*path, data}});
     }
 
     bool Delete(const std::string& rawPath) {
@@ -1120,6 +1146,21 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string command = argv[1];
+    // Read the whole draft before opening the target or emitting ATA diagnostics.
+    // A short pipe write must never publish a truncated edit.
+    std::vector<std::uint8_t> draft;
+    if (command == "save-text") {
+        if (argc != 6 || _setmode(_fileno(stdin), _O_BINARY) == -1) return 1;
+        const std::string length = argv[5];
+        if (length.empty() || length.size() > 7 || length.find_first_not_of("0123456789") != std::string::npos ||
+            std::stoul(length) > kMaxTextBytes) return 1;
+        draft.resize(std::stoul(length));
+        if ((!draft.empty() && !std::cin.read(reinterpret_cast<char*>(draft.data()), draft.size())) ||
+            std::cin.peek() != EOF || std::find(draft.begin(), draft.end(), 0) != draft.end()) {
+            std::cerr << "Invalid or incomplete text editor input.\n";
+            return 1;
+        }
+    }
     // ATA diagnostics use cout too. Keep them out of the binary export pipe.
     if (command == "export-stream") std::cout.rdbuf(std::cerr.rdbuf());
     Store store;
@@ -1146,6 +1187,8 @@ int main(int argc, char** argv) {
     }
     if (command == "get" && argc == 5) return store.Get(argv[3], argv[4]) ? 0 : 3;
     if (command == "show" && argc == 4) return store.ShowText(argv[3]) ? 0 : 3;
+    if (command == "edit-text" && argc == 4) return store.ShowText(argv[3], true) ? 0 : 3;
+    if (command == "save-text") return store.SaveText(argv[3], argv[4], draft) ? 0 : 3;
     if (command == "delete" && argc == 4) return store.Delete(argv[3]) ? 0 : 3;
     if (command == "rename" && argc == 5) return store.Rename(argv[3], argv[4]) ? 0 : 3;
     if (command == "list" && argc == 3) {

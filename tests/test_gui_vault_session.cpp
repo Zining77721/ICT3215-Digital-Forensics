@@ -144,7 +144,7 @@ void TestSelectionDestinations(HWND parent, const std::wstring& source) {
     PopulateExpandedVaultList(entries);
     SelectVaultRow(2);
     HandleCommand(parent, ID_PREVIEW_TEXT, CaptureRename);
-    Check(renameArguments == std::vector<std::wstring>{L"show", L"/one/nested/read me.txt"},
+    Check(renameArguments == std::vector<std::wstring>{L"edit-text", L"/one/nested/read me.txt"},
         "preview did not use the highlighted file");
     std::wstring selected;
     Check(RequireVaultSelection(selected, true) && selected == L"/one/nested/read me.txt",
@@ -279,7 +279,7 @@ void TestFolderHierarchy(HWND parent, const std::wstring& source) {
         "short labels lost their full source path or parent directory");
     renameArguments.clear();
     HandleCommand(parent, ID_PREVIEW_TEXT, CaptureRename);
-    Check(renameArguments == std::vector<std::wstring>{L"show", deepPath}, "preview used a basename as its source");
+    Check(renameArguments == std::vector<std::wstring>{L"edit-text", deepPath}, "preview used a basename as its source");
     importFileSelection = source;
     HandleCommand(parent, ID_IMPORT, CaptureRename, CaptureReplacement, CaptureImportFile);
     Check(renameArguments == std::vector<std::wstring>{L"put", source, L"/alpha/nested/" + filename},
@@ -801,6 +801,75 @@ void TestDiskDropdown(HWND parent) {
     SetBusy(false, L"Ready");
 }
 
+void TestIdleSessionRecovery() {
+    Task save;
+    save.directSource = true;
+    save.sessionTarget = std::string(64, 'A');
+    save.command = L"save-text";
+    save.standardInput = "unsaved edit";
+    save.resumeCommand = L"guarded Open";
+    const std::string refusal = "NTH_SESSION_NEEDS_OPEN\r\nNTH_DIRECT_SESSION_INVALID\r\n";
+    for (const std::string scenario : {"success", "wrong target", "second refusal"}) {
+        const bool verified = scenario != "wrong target";
+        int attempts = 0, recoveries = 0;
+        TaskResult result;
+        RunWithSessionRecovery(save, result, [&](const Task& command, TaskResult& response) {
+            if (command.command == save.resumeCommand) {
+                ++recoveries;
+                Check(command.standardInput.empty(), "draft passed into Open");
+                response.exitCode = 0;
+                response.output = "NTH_SESSION_TARGET " + (verified ? save.sessionTarget : "wrong") + "\n";
+                return;
+            }
+            Check(command.command == save.command && command.standardInput == save.standardInput, "lost original save request");
+            ++attempts;
+            const bool completed = attempts == 2 && scenario == "success";
+            response.exitCode = completed ? 0 : 2;
+            response.output = completed ? "saved" : refusal;
+        });
+        Check(recoveries == 1 && attempts == (verified ? 2 : 1), "wrong retry count for verified/unverified Open");
+        Check((result.exitCode == 0 && result.output == "saved") == (scenario == "success"), "incorrect result after recovery");
+    }
+    TaskResult failed;
+    failed.exitCode = 2;
+    failed.output = "NTH_DIRECT_SESSION_INVALID\n";
+    Check(!CanResumeFileOperation(save, failed), "generic source failure triggered recovery");
+    failed.output = refusal + "NTH_STORE_REOPEN_REQUIRED\n";
+    Check(!CanResumeFileOperation(save, failed), "interrupted write became retryable");
+    failed.exitCode = 1;
+    failed.output = refusal;
+    save.display = L"Export all HPA files as ZIP";
+    Check(CanResumeFileOperation(save, failed), "ZIP source guard did not permit recovery");
+}
+
+void TestTextEditor(HWND parent) {
+    TextDocument document;
+    document.path = L"/folder/notes.txt";
+    const std::string original = "\xef\xbb\xbf" "caf\xc3\xa9\nline 2\r\nlast";
+    Check(document.Load("ATA diagnostics\nNTH_EDIT_TEXT 42 " + std::to_string(original.size()) + "\n" + original),
+          "editor could not decode a verified file");
+    Check(document.text == L"caf\u00e9\r\nline 2\r\nlast" && document.crc == L"42", "editor decoded the wrong text");
+    std::string encoded;
+    Check(document.Encode(document.text + L"!", encoded) && encoded == original + "!", "save lost BOM, Unicode or line endings");
+    TextDocument empty, legacy, truncated;
+    Check(empty.Load("\nNTH_EDIT_TEXT 0 0\n") && empty.Encode(L"", encoded) && encoded.empty(), "empty file round trip failed");
+    Check(legacy.Load("\nNTH_EDIT_TEXT 1 1\n\xff") && legacy.readOnly && !legacy.Encode(L"x", encoded), "legacy text was editable");
+    Check(!truncated.Load("\nNTH_EDIT_TEXT 1 3\nab"), "truncated editor response accepted");
+
+    HWND editor = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(IDD_TEXT_EDITOR), parent,
+                                     TextEditorProcedure, reinterpret_cast<LPARAM>(&document));
+    Check(editor != nullptr, "editor dialog creation failed");
+    const HWND body = GetDlgItem(editor, IDC_TEXT_BODY);
+    Check(GetText(body) == document.text && !IsWindowEnabled(GetDlgItem(editor, IDOK)), "editor loaded incorrect contents or enabled Save too soon");
+    g_direct = true;
+    SendMessageW(body, EM_SETSEL, document.text.size(), document.text.size());
+    SendMessageW(body, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"!"));
+    Check(IsWindowEnabled(GetDlgItem(editor, IDOK)) && GetText(body) == document.text + L"!", "typing did not enable Save");
+    g_direct = false;
+    DestroyWindow(editor);
+    g_textEditor = nullptr;
+}
+
 int main() {
     g_instance = GetModuleHandleW(nullptr);
     INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
@@ -814,6 +883,8 @@ int main() {
         0, 0, 1235, 985, nullptr, nullptr, g_instance, nullptr);
     try {
         Check(parent != nullptr, "hidden test window creation failed");
+        TestIdleSessionRecovery();
+        TestTextEditor(parent);
         TestDiskDropdown(parent);
         Check(g_size && IsWindowEnabled(g_size), "creation size should initially be editable");
         TaskResult opened;

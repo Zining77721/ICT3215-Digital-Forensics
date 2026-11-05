@@ -3,6 +3,7 @@ param(
     [ValidateRange(0,63)][int]$DiskNumber = 0,
     [ValidateRange(1,131071)][UInt64]$SizeMiB = 64,
     [string]$AtaSerial = '',
+    [ValidatePattern('^[0-9A-F]{64}$')][string]$ResumeTarget,
     [switch]$Confirmed,
     [switch]$WaitForReconnect
 )
@@ -64,6 +65,15 @@ function Get-HpaPolicyPath {
     try { $key = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Serial.Trim().ToUpperInvariant())))).Replace('-','') }
     finally { $sha.Dispose() }
     Join-Path $PSScriptRoot "hpa-state-$key.json"
+}
+
+function Get-SessionTarget {
+    param([string]$Identity, [UInt64]$NativeBytes, [UInt64]$HiddenMiB)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes("$NativeBytes/$HiddenMiB/$Identity")
+        return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')
+    } finally { $sha.Dispose() }
 }
 
 function Read-HpaPolicy {
@@ -275,8 +285,15 @@ function Get-ResizeVolume {
     # Reject extended/logical, dynamic, multi-partition, boot and encrypted layouts.
     if ($partitions.Count -ne 1) { throw 'Automatic resizing currently requires one primary NTFS partition.' }
     $p = $partitions[0]
-    if ($p.IsBoot -or $p.IsSystem -or $p.IsActive -or $p.MbrType -ne 7) {
-        throw 'Automatic resizing requires a non-boot primary NTFS data partition.'
+    $partitionLabel = "Disk $Number partition $($p.PartitionNumber)"
+    if ($p.IsBoot -or $p.IsSystem) {
+        throw "$partitionLabel is a boot or system partition. Automatic resizing requires a dedicated data partition."
+    }
+    if ($p.IsActive) {
+        throw "$partitionLabel is marked active in the MBR. Automatic resizing requires an inactive primary NTFS data partition."
+    }
+    if ($p.MbrType -ne 7) {
+        throw "$partitionLabel has MBR type $($p.MbrType). Automatic resizing requires a primary NTFS data partition with MBR type 7."
     }
     $v = $p | Get-Volume -ErrorAction Stop
     if (!$v -or $v.FileSystem -ne 'NTFS' -or "$($v.HealthStatus)" -ne 'Healthy') {
@@ -320,7 +337,8 @@ function Save-WorkflowStage {
 
 function Invoke-VaultWorkflow {
     param([ValidateSet('Plan','Prepare','Create','Open','Close','Online','Destroy')][string]$Operation,
-          [int]$Number, [UInt64]$HiddenMiB, [string]$Serial, [bool]$Approved, [bool]$Wait = $false)
+          [int]$Number, [UInt64]$HiddenMiB, [string]$Serial, [bool]$Approved, [bool]$Wait = $false,
+          [string]$ResumeKey = '')
     if ([string]::IsNullOrWhiteSpace($Serial)) { throw 'Run Test ATA first; an exact ATA serial is required.' }
     if ($Number -lt 0 -or $Number -gt 63 -or
         ($Operation -ne 'Open' -and ($HiddenMiB -lt 1 -or $HiddenMiB -gt 131071))) {
@@ -337,7 +355,15 @@ function Invoke-VaultWorkflow {
         ($Operation -eq 'Destroy' -and [UInt64]$policy.ReclaimMiB -ne $HiddenMiB))) {
         throw 'Reclamation is pending. Use Destroy & reclaim with the original size to resume without another erase.'
     }
-    if ($Operation -eq 'Open') { $HiddenMiB = Get-DetectedVaultSize $initial.Ata $policy }
+    if ($ResumeKey) {
+        if ($Operation -ne 'Open' -or (Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB) -cne $ResumeKey) {
+            throw 'Session recovery refused: the original Windows identity, native capacity or storage size changed.'
+        }
+        if ($policy -and $policy.Mode -eq 'Hidden' -and !$policy.Exposed) {
+            throw 'Session recovery refused: the saved session was explicitly closed.'
+        }
+        Write-Host '[Open] Restoring the verified editing session for the pending file operation.'
+    } elseif ($Operation -eq 'Open') { $HiddenMiB = Get-DetectedVaultSize $initial.Ata $policy }
     $hiddenBytes = $HiddenMiB * 1MB
     if ($hiddenBytes -ge $initial.Ata.Native) { throw 'HPA storage must be smaller than the disk.' }
     if ($policy -and $policy.Mode -eq 'Hidden' -and [UInt64]$policy.HiddenMiB -ne $HiddenMiB) {
@@ -409,6 +435,9 @@ function Invoke-VaultWorkflow {
                 throw 'Pending native-capacity reclamation has an unexpected HPA boundary. Disk offline; review before proceeding.'
             }
             $beforeExposure = Get-GuardedDisk $Number $Serial $identity
+            if ($Operation -eq 'Open' -and !$beforeExposure.Disk.IsOffline) {
+                throw 'Disk did not stay offline. Open refused before restoring native capacity.'
+            }
             if ($Operation -eq 'Open' -and ($beforeExposure.Ata.Native -ne $initial.Ata.Native -or
                 $beforeExposure.Ata.Current -ne $initial.Ata.Current)) {
                 throw 'ATA capacity changed after HPA size detection. Disk left offline.'
@@ -425,11 +454,12 @@ function Invoke-VaultWorkflow {
                 # I/O uses bounded SAT commands and NTFS remains offline.
                 Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify') | Write-Host
                 $verified = Get-GuardedDisk $Number $Serial $identity
-                if ($verified.Ata.Native -ne $initial.Ata.Native -or $verified.Ata.Current -ne $initial.Ata.Native) {
+                if (!$verified.Disk.IsOffline -or $verified.Ata.Native -ne $initial.Ata.Native -or $verified.Ata.Current -ne $initial.Ata.Native) {
                     throw 'ATA capacity changed during stored-file verification. Disk left offline.'
                 }
                 Save-WorkflowStage $Number $Serial $Operation 'HPA files open via ATA; temporary exposure, disk offline' $HiddenMiB
                 Write-Host "NTH_VAULT_SIZE_MIB $HiddenMiB"
+                Write-Host "NTH_SESSION_TARGET $(Get-SessionTarget $identity $verified.Ata.Native $HiddenMiB)"
                 return
             }
             if ($pendingReclaim) {
@@ -528,6 +558,7 @@ function Invoke-VaultWorkflow {
             Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'create') | Write-Host
         }
         Save-WorkflowStage $Number $Serial $Operation 'Prepared; disk offline and native range exposed' $HiddenMiB
+        if ($Operation -eq 'Create') { Write-Host "NTH_SESSION_TARGET $(Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB)" }
     } catch {
         $capacityMismatch = $_.Exception.Data['BackendExitCode'] -in @(106,107)
         if ($changed) {
@@ -548,6 +579,9 @@ function Invoke-VaultWorkflow {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) }
-    catch { Write-Error $_; exit 1 }
+    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget }
+    catch {
+        [Console]::Error.WriteLine("[$Action] $($_.Exception.Message)")
+        exit 1
+    }
 }

@@ -7,6 +7,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include "numeric_edit.h"
+#include "editor_resource.h"
+#include "text_document.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +31,7 @@ namespace {
 
 constexpr UINT kTaskComplete = WM_APP + 1;
 constexpr UINT kWaitReconnect = WM_APP + 2;
+constexpr UINT kResumeSession = WM_APP + 3;
 constexpr UINT_PTR kVaultMoveTimer = 0x4e5448;
 constexpr int kAppIconResource = 101;
 
@@ -84,6 +87,8 @@ struct Task {
     std::wstring command;
     std::wstring display;
     std::string standardInput;
+    std::string sessionTarget;
+    std::wstring resumeCommand;
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
@@ -96,6 +101,7 @@ struct TaskResult {
     DWORD exitCode{1};
     std::wstring display;
     std::string output;
+    std::string recoveryLog;
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
@@ -130,6 +136,9 @@ HWND g_status{};
 HWND g_vaultList{};
 HWND g_tooltip{};
 HWND g_tabs{};
+HWND g_textEditor{};
+constexpr wchar_t kOpenText[] = L"Open HPA text editor";
+constexpr wchar_t kSaveText[] = L"Save HPA text file";
 HWND g_locationLabel{};
 bool g_busy{};
 bool g_direct{};
@@ -137,6 +146,7 @@ bool g_closePending{};
 bool g_reconnectPending{};
 bool g_sessionStale{};
 std::wstring g_directDisk, g_directSize, g_directSerial;
+std::wstring g_sessionTarget;
 std::wstring g_inlineRenamePath;
 std::wstring g_selectionAfterRefresh;
 std::wstring g_vaultMoveSource;
@@ -288,6 +298,7 @@ void SetDirectMode(bool active) {
         ClearVaultUi();
         SetText(g_sessionLabel, L"HPA files open - editing directly on Disk " + g_directDisk);
     } else {
+        g_sessionTarget.clear();
         CancelVaultMove();
         CancelInlineRename();
         SetText(g_sessionLabel, L"No HPA files open");
@@ -421,17 +432,7 @@ void SetBusy(bool busy, const wchar_t* status) {
     SetText(g_status, status);
 }
 
-DWORD WINAPI TaskThread(void* parameter) {
-    std::unique_ptr<Task> task(static_cast<Task*>(parameter));
-    auto result = std::make_unique<TaskResult>();
-    result->display = task->display;
-    result->parseVaultList = task->parseVaultList;
-    result->refreshVault = task->refreshVault;
-    result->directSource = task->directSource;
-    result->selectionAfterChange = task->selectionAfterChange;
-    result->renamedFrom = task->renamedFrom;
-    result->parseDiskList = task->parseDiskList;
-
+void RunTaskProcess(const Task& task, TaskResult& result) {
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     HANDLE outputRead = nullptr;
     HANDLE outputWrite = nullptr;
@@ -441,10 +442,8 @@ DWORD WINAPI TaskThread(void* parameter) {
         !SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0) ||
         !CreatePipe(&inputRead, &inputWrite, &security, 0) ||
         !SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0)) {
-        result->output = "Could not create process pipes.\r\n";
-        PostMessageW(task->window, kTaskComplete, 0,
-                     reinterpret_cast<LPARAM>(result.release()));
-        return 0;
+        result.output = "Could not create process pipes.\r\n";
+        return;
     }
 
     STARTUPINFOW startup{};
@@ -455,7 +454,7 @@ DWORD WINAPI TaskThread(void* parameter) {
     startup.hStdError = outputWrite;
     startup.hStdInput = inputRead;
     PROCESS_INFORMATION process{};
-    std::vector<wchar_t> mutableCommand(task->command.begin(), task->command.end());
+    std::vector<wchar_t> mutableCommand(task.command.begin(), task.command.end());
     mutableCommand.push_back(L'\0');
     const std::wstring workingDirectory = AppDirectory();
     const BOOL created = CreateProcessW(
@@ -464,19 +463,17 @@ DWORD WINAPI TaskThread(void* parameter) {
     CloseHandle(outputWrite);
     CloseHandle(inputRead);
     if (!created) {
-        result->output = "Could not start command. Windows error " +
+        result.output = "Could not start command. Windows error " +
                          std::to_string(GetLastError()) + "\r\n";
         CloseHandle(outputRead);
         CloseHandle(inputWrite);
-        PostMessageW(task->window, kTaskComplete, 0,
-                     reinterpret_cast<LPARAM>(result.release()));
-        return 0;
+        return;
     }
 
-    if (!task->standardInput.empty()) {
+    if (!task.standardInput.empty()) {
         DWORD written = 0;
-        WriteFile(inputWrite, task->standardInput.data(),
-                  static_cast<DWORD>(task->standardInput.size()), &written, nullptr);
+        WriteFile(inputWrite, task.standardInput.data(),
+                  static_cast<DWORD>(task.standardInput.size()), &written, nullptr);
     }
     CloseHandle(inputWrite);
 
@@ -485,22 +482,81 @@ DWORD WINAPI TaskThread(void* parameter) {
     bool reconnectNoticeSent=false;
     while (ReadFile(outputRead, buffer.data(), static_cast<DWORD>(buffer.size()),
                     &read, nullptr) && read != 0) {
-        result->output.append(buffer.data(), read);
-        if (!reconnectNoticeSent && task->display.rfind(L"Disk workflow:",0) == 0 &&
-            result->output.find("\nNTH_WAIT_RECONNECT") != std::string::npos) {
-            PostMessageW(task->window,kWaitReconnect,0,0);
+        result.output.append(buffer.data(), read);
+        if (!reconnectNoticeSent && task.display.rfind(L"Disk workflow:",0) == 0 &&
+            result.output.find("\nNTH_WAIT_RECONNECT") != std::string::npos) {
+            PostMessageW(task.window,kWaitReconnect,0,0);
             reconnectNoticeSent=true;
         }
     }
     WaitForSingleObject(process.hProcess, INFINITE);
-    GetExitCodeProcess(process.hProcess, &result->exitCode);
+    GetExitCodeProcess(process.hProcess, &result.exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(outputRead);
+}
+
+bool HasOutputLine(const std::string& output, const std::string& line) {
+    std::istringstream lines(output);
+    std::string candidate;
+    while (std::getline(lines, candidate)) {
+        if (!candidate.empty() && candidate.back() == '\r') candidate.pop_back();
+        if (candidate == line) return true;
+    }
+    return false;
+}
+
+bool CanResumeFileOperation(const Task& task, const TaskResult& failed) {
+    // Only the physical source guard emits these markers, before file I/O.
+    const bool zip = task.display == L"Export all HPA files as ZIP";
+    return task.directSource && !task.resumeCommand.empty() &&
+           (zip ? failed.exitCode == 1 : failed.exitCode == 2) &&
+           HasOutputLine(failed.output, "NTH_SESSION_NEEDS_OPEN") &&
+           HasOutputLine(failed.output, "NTH_DIRECT_SESSION_INVALID") &&
+           !HasOutputLine(failed.output, "NTH_STORE_REOPEN_REQUIRED");
+}
+
+template<class RunProcess>
+void RunWithSessionRecovery(const Task& task, TaskResult& result, RunProcess run) {
+    run(task, result);
+    if (CanResumeFileOperation(task, result)) {
+        if (task.window) PostMessageW(task.window, kResumeSession, 0, 0);
+        Task reopen;
+        reopen.command = task.resumeCommand;
+        TaskResult verified;
+        run(reopen, verified);
+        result.recoveryLog = result.output + "\r\nReopening the idle HPA session.\r\n" + verified.output;
+        if (verified.exitCode == 0 && HasOutputLine(verified.output, "NTH_SESSION_TARGET " + task.sessionTarget)) {
+            // Reuse the original arguments and stdin (including any text draft).
+            // The repeated source guard still has to pass before the operation starts.
+            result.output.clear();
+            result.exitCode = 1;
+            run(task, result);
+        } else {
+            result.recoveryLog += "\r\nSession recovery failed verification. The requested operation was not retried.\r\n";
+        }
+    }
+}
+
+DWORD WINAPI TaskThread(void* parameter) {
+    std::unique_ptr<Task> task(static_cast<Task*>(parameter));
+    auto result = std::make_unique<TaskResult>();
+    result->display = task->display;
+    result->parseVaultList = task->parseVaultList;
+    result->refreshVault = task->refreshVault;
+    result->directSource = task->directSource;
+    result->selectionAfterChange = task->selectionAfterChange;
+    result->renamedFrom = task->renamedFrom;
+    result->parseDiskList = task->parseDiskList;
+    RunWithSessionRecovery(*task, *result, RunTaskProcess);
     PostMessageW(task->window, kTaskComplete, 0,
                  reinterpret_cast<LPARAM>(result.release()));
     return 0;
 }
+
+std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
+                             const std::wstring& size, const std::wstring& serial,
+                             const std::wstring& resumeTarget = {});
 
 void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& display, const std::string& input = {},
@@ -518,6 +574,10 @@ void RunAsync(HWND window, const std::wstring& command,
     task->parseVaultList = parseVaultList;
     task->refreshVault = refreshVault;
     task->directSource = directSource;
+    if (directSource && g_direct && !g_sessionTarget.empty()) {
+        task->sessionTarget = NarrowAscii(g_sessionTarget);
+        task->resumeCommand = WorkflowCommand(L"Open", g_directDisk, g_directSize, g_directSerial, g_sessionTarget);
+    }
     task->selectionAfterChange = selectionAfterChange;
     task->renamedFrom = renamedFrom;
     task->parseDiskList = parseDiskList;
@@ -760,6 +820,20 @@ bool CaptureOpenVaultSize(const TaskResult& result, const std::wstring& output) 
     return true;
 }
 
+std::wstring ReadSessionTarget(const std::string& output) {
+    std::istringstream lines(output);
+    std::string line, found;
+    const std::string prefix = "NTH_SESSION_TARGET ";
+    while (std::getline(lines, line)) {
+        if (line.rfind(prefix, 0) != 0) continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto value = line.substr(prefix.size());
+        if (!found.empty() || value.size() != 64 || value.find_first_not_of("0123456789ABCDEF") != std::string::npos) return {};
+        found = value;
+    }
+    return std::wstring(found.begin(), found.end());
+}
+
 std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& output) {
     const bool workflow = result.display.rfind(L"Disk workflow:", 0) == 0;
     const bool directFailure = result.directSource && result.exitCode != 0;
@@ -896,8 +970,8 @@ void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
     RunAsync(window, BuildCommand(executable, arguments), display, input);
 }
 
-void RunStore(HWND window, const std::vector<std::wstring>& arguments,
-              const std::wstring& display, bool parseVaultList = false) {
+void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
+                  const std::wstring& display, bool parseVaultList, const std::string& input) {
     if (!g_direct || arguments.empty()) {
         MessageBoxW(window, L"Open HPA files or prepare HPA storage before managing files.",
                     L"No HPA files open", MB_OK | MB_ICONINFORMATION);
@@ -908,11 +982,65 @@ void RunStore(HWND window, const std::vector<std::wstring>& arguments,
     actual.insert(actual.end(), arguments.begin(), arguments.end());
     const auto& operation = arguments.front();
     const bool changesContents = operation == L"mkdir" || operation == L"put" || operation == L"put-many" ||
-        operation == L"rename" || operation == L"delete";
+        operation == L"rename" || operation == L"delete" || operation == L"save-text";
+    const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
-             display, {}, parseVaultList, changesContents, true,
-             (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
+             display, input, parseVaultList, changesContents, true,
+             editorOperation ? arguments.at(1) :
+                 (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
              false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
+}
+
+void RunStore(HWND window, const std::vector<std::wstring>& arguments,
+              const std::wstring& display, bool parseVaultList = false) {
+    RunStoreTask(window, arguments, display, parseVaultList, {});
+}
+
+INT_PTR CALLBACK TextEditorProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* document = reinterpret_cast<TextDocument*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    const HWND body = GetDlgItem(dialog, IDC_TEXT_BODY);
+    if (message == WM_INITDIALOG) {
+        document = reinterpret_cast<TextDocument*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        g_textEditor = dialog;
+        SetText(dialog, document->path + (document->readOnly ? L" - Read only (non-UTF-8)" : L" - HPA text editor"));
+        SendMessageW(body, EM_SETLIMITTEXT, 2 * 1024 * 1024 + 1, 0);
+        SetText(body, document->text);
+        SendMessageW(body, EM_SETMODIFY, FALSE, 0);
+        SendMessageW(body, EM_SETREADONLY, document->readOnly, 0);
+        EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
+        SetFocus(body);
+        return FALSE;
+    }
+    if (!document) return FALSE;
+    if (message == WM_COMMAND && LOWORD(wParam) == IDC_TEXT_BODY && HIWORD(wParam) == EN_CHANGE) {
+        EnableWindow(GetDlgItem(dialog, IDOK), !g_busy && g_direct && !document->readOnly);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+        if (g_busy || !g_direct || g_sessionStale || g_closePending || document->readOnly) return TRUE;
+        std::string bytes;
+        if (!document->Encode(GetText(body), bytes)) {
+            MessageBoxW(dialog, L"Use valid Unicode text that fits within 1 MiB when saved as UTF-8.",
+                        L"Cannot save text", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        RunStoreTask(GetParent(dialog), {L"save-text", document->path, document->crc, std::to_wstring(bytes.size())},
+                     kSaveText, false, bytes);
+        if (g_busy) {
+            SendMessageW(body, EM_SETREADONLY, TRUE, 0);
+            EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
+        }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
+        if (g_busy) return TRUE;
+        if (SendMessageW(body, EM_GETMODIFY, 0, 0) &&
+            !Confirm(dialog, L"Unsaved changes", L"Discard your edits to " + document->path + L"?")) return TRUE;
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 struct DroppedFileImport {
@@ -1446,19 +1574,25 @@ std::wstring OfflineCommand(const std::wstring& disk) {
 }
 
 
-void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& disk,
-                 const std::wstring& size, const std::wstring& serial) {
+std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
+                             const std::wstring& size, const std::wstring& serial, const std::wstring& resumeTarget) {
     // Process-scoped policy permits our locally built script without altering machine policy.
     std::vector<std::wstring> args{L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"RemoteSigned", L"-File",
         ToolPath(L"disk_workflow.ps1"), L"-Action", action, L"-DiskNumber", disk,
         L"-AtaSerial", serial};
-    if (action != L"Open") {
+    if (action != L"Open" || !resumeTarget.empty()) {
         args.push_back(L"-SizeMiB");
         args.push_back(size);
     }
     if (action != L"Plan") args.push_back(L"-Confirmed");
     if (action == L"Close" || action == L"Destroy") args.push_back(L"-WaitForReconnect");
-    RunAsync(window, BuildCommand(L"powershell.exe", args), L"Disk workflow: " + action);
+    if (!resumeTarget.empty()) { args.push_back(L"-ResumeTarget"); args.push_back(resumeTarget); }
+    return BuildCommand(L"powershell.exe", args);
+}
+
+void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& disk,
+                 const std::wstring& size, const std::wstring& serial) {
+    RunAsync(window, WorkflowCommand(action, disk, size, serial), L"Disk workflow: " + action);
 }
 
 void ResetGuided() {
@@ -1662,7 +1796,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             break;
         case ID_PREVIEW_TEXT:
             if (RequireVaultSelection(vaultPath, true))
-                runStore(window, {L"show", vaultPath}, L"View concealed text file " + vaultPath, false);
+                runStore(window, {L"edit-text", vaultPath}, kOpenText, false);
             break;
         case ID_MKDIR:
             if (CanRenameInline()) {
@@ -1947,7 +2081,7 @@ void CreateTaskInterface(HWND window) {
     HWND rename = AddButton(vault, L"Rename", 695, firstActionRow + actionRowStep, 211, ID_RENAME, false, actionButtonHeight);
     AddTip(rename, L"Select a file or folder in the list, then rename it using the native Windows editor.");
     AddButton(vault, L"Delete", 916, firstActionRow + actionRowStep, 211, ID_DELETE, true, actionButtonHeight);
-    AddButton(vault, L"View selected .txt", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
+    AddButton(vault, L"View / edit selected .txt", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
     AddButton(vault, L"Export copy", 695, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT, false, actionButtonHeight);
     HWND exportZip = AddButton(vault, L"Export all as ZIP", 916, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT_ZIP, false, actionButtonHeight);
     AddTip(exportZip, L"Exports all current files and folders, including empty folders, to one compressed ZIP archive.");
@@ -2088,12 +2222,34 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             AppendLog(L"\r\nRECONNECT DRIVE POWER NOW. Waiting up to 60 seconds; the current operation resumes automatically after verification.\r\n");
             MessageBeep(MB_ICONEXCLAMATION);
             return 0;
+        case kResumeSession:
+            SetText(g_status, L"Reopening the idle HPA session and verifying the drive before continuing...");
+            return 0;
         case kTaskComplete: {
             std::unique_ptr<TaskResult> result(
                 reinterpret_cast<TaskResult*>(lParam));
-            std::wstring output = Utf8ToWide(result->output);
+            TextDocument document;
+            const bool openText = result->display == kOpenText;
+            const bool savedText = result->display == kSaveText;
+            std::wstring output;
+            if (openText) {
+                document.path = result->selectionAfterChange;
+                if (result->exitCode == 0 && !document.Load(result->output)) {
+                    result->exitCode = 1;
+                    output = L"Could not read the verified editor response.\r\n";
+                }
+                // Forward diagnostics only. File bytes stay out of console, audit and marker parsers.
+                output += Utf8ToWide(result->output.substr(0, result->output.find("\nNTH_EDIT_TEXT ")));
+            } else {
+                output = Utf8ToWide(result->output);
+            }
             if (result->parseDiskList)
                 PopulateDiskChoices(result->exitCode == 0 ? output : L"");
+            if (result->exitCode == 0 && g_guided.stage == 1 &&
+                ((g_guided.flow == GuidedFlow::OpenHidden && result->display == L"Disk workflow: Open") ||
+                 (g_guided.flow == GuidedFlow::CreateDirect && result->display == L"Disk workflow: Create"))) {
+                g_sessionTarget = ReadSessionTarget(result->output);
+            }
             if (result->exitCode == 0 && g_guided.flow == GuidedFlow::OpenHidden &&
                 g_guided.stage == 1 && !CaptureOpenVaultSize(*result, output)) {
                 result->exitCode = 1;
@@ -2118,13 +2274,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             if (result->parseVaultList && result->exitCode != 0 && g_vaultList) {
                 ClearVaultUi();
             }
+            if (!result->recoveryLog.empty()) {
+                const auto recovery = Utf8ToWide(result->recoveryLog);
+                AppendLog(recovery);
+                WriteAuditLog(recovery);
+            }
             AppendLog(FormatConsoleOutput(*result, output));
             const std::wstring conclusion = L"\r\n[exit code " +
                 std::to_wstring(result->exitCode) + L"]\r\n";
             AppendLog(conclusion);
-            WriteAuditLog(result->display + L"\r\n" +
-                (result->display.find(L"View concealed text file") != std::wstring::npos ?
-                 L"Text preview omitted from audit log.\r\n" : output) + conclusion);
+            WriteAuditLog(result->display + L"\r\n" + output + conclusion);
             SetBusy(false, result->exitCode == 0 ? L"Completed successfully" :
                                                    L"Operation failed — inspect output");
             if (result->parseDiskList && result->exitCode == 0)
@@ -2132,11 +2291,6 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     L"No disks detected — inspect the output, then try Detect disks again" :
                     g_direct ? L"Disk list updated — the open HPA session remains locked to its drive" :
                     L"Select a disk from the dropdown, then use Test ATA");
-            if (result->exitCode == 0 &&
-                result->display.find(L"View concealed text file") != std::wstring::npos) {
-                SetText(g_status,
-                    L"Text content displayed below — CRC-32 was verified before preview");
-            }
             if (result->exitCode != 0) {
                 const bool sessionLost = DirectSessionWasLost(*result, output);
                 const bool interruptedWrite = StoreWriteNeedsReopen(*result, output);
@@ -2163,14 +2317,25 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     SetText(g_status,L"Reclamation paused - inspect the output; a retry resumes verification and extension");
                 }
                 ResetGuided();
-                MessageBoxW(window, interruptedWrite ? L"A storage write was interrupted and may already have committed.\n\nUse Open HPA files to reload and verify the stored result before retrying. The disk may still be exposed. Do not recreate HPA storage." :
+                if (savedText && g_textEditor) {
+                    SendDlgItemMessageW(g_textEditor, IDC_TEXT_BODY, EM_SETREADONLY, !g_direct, 0);
+                    EnableWindow(GetDlgItem(g_textEditor, IDOK), g_direct);
+                }
+                MessageBoxW(savedText && g_textEditor ? g_textEditor : window, interruptedWrite ? L"A storage write was interrupted and may already have committed.\n\nUse Open HPA files to reload and verify the stored result before retrying. The disk may still be exposed. Do not recreate HPA storage." :
                     sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
                     reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
+                    savedText ? (L"Save failed. Your draft is still open.\n\n" + output).c_str() :
                     L"The operation did not complete successfully. Inspect the output panel before continuing.",
                             L"NothingThere", MB_OK | MB_ICONWARNING);
+            } else if (openText) {
+                const auto closed = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TEXT_EDITOR), window,
+                                                    TextEditorProcedure, reinterpret_cast<LPARAM>(&document));
+                g_textEditor = nullptr;
+                if (closed == -1) MessageBoxW(window, L"Could not open the text editor.", L"NothingThere", MB_OK | MB_ICONERROR);
             } else if (g_guided.flow != GuidedFlow::None) {
                 ContinueGuided(window);
             } else if (result->refreshVault) {
+                if (savedText && g_textEditor) EndDialog(g_textEditor, IDOK);
                 if (!result->renamedFrom.empty())
                     RemapExpandedVaultFolders(result->renamedFrom, result->selectionAfterChange);
                 g_selectionAfterRefresh = result->selectionAfterChange;

@@ -92,6 +92,37 @@ Windows' shrink limit can be smaller than the free-byte count shown in Explorer
 because some filesystem data cannot be relocated. The app refuses a request
 that exceeds the supported shrinkable range.
 
+### When Prepare reports an active MBR partition
+
+An MBR partition can be marked **active** even when Windows is running from
+another drive. The flag identifies the partition a legacy BIOS boot process
+can use to start the system. To protect potentially bootable disks, **Prepare
+HPA storage** checks this flag before shrinking NTFS. If it finds an active
+partition, it stops before resizing the partition or creating HPA storage.
+The drive can therefore pass **Test ATA** and still fail this layout check.
+
+If the drive needs to remain bootable, keep the active flag and use a different
+data drive. For a dedicated drive that will never need to boot:
+
+1. Use **Detect disks** and **Test ATA** to confirm the drive's model, serial
+   and current disk number. If Prepare left it offline, use **Disk Tools →
+   Bring online**.
+2. In administrator PowerShell, inspect the partition named in the error.
+   The example uses disk 2, partition 1. Substitute the verified numbers from
+   your own system.
+   ```powershell
+   Get-Partition -DiskNumber 2 -PartitionNumber 1 |
+       Select-Object DiskNumber, PartitionNumber, IsBoot, IsSystem, IsActive
+   ```
+3. If `IsBoot` and `IsSystem` are both `False` and `IsActive` is `True`,
+   clear the active flag on the confirmed data partition.
+   ```powershell
+   Set-Partition -DiskNumber 2 -PartitionNumber 1 -IsActive $false -ErrorAction Stop
+   ```
+4. Repeat the inspection and verify that `IsActive` now reads `False`. Run
+   **Disk Tools → Plan / shrink check**. Once it reports `READY`, run
+   **Prepare HPA storage** again.
+
 ## Manage files and folders
 
 The **Name** column displays short names with indented children. Opening storage
@@ -112,7 +143,7 @@ including collision checks against collapsed contents.
 | **Rename** or double-click | Opens the native Windows name editor. Enter saves and Escape cancels. Folder contents keep their relative paths. |
 | Internal drag | Moves a file or populated folder into a destination folder, or to root when dropped on empty space. Target highlighting and edge scrolling help navigation. |
 | **Delete** | Deletes the selected file or empty folder. |
-| **View selected .txt** | Displays CRC-verified text up to 1 MiB. Files containing NUL bytes must be exported for viewing. |
+| **View / edit selected .txt** | Opens the CRC-verified file in a separate editor. **Save to HPA** replaces the same file and refreshes the list. Closing with unsaved edits prompts before discarding them. |
 | **Export copy** | Saves a copy of the selected file to an accessible volume. |
 | **Export all as ZIP** | Exports the complete current tree, including empty files and folders, to one compressed archive. |
 
@@ -193,14 +224,17 @@ A port cycle requires its explicit confirmation.
 
 ## Interrupted sessions
 
-A disk reset, reconnection or external HPA change can invalidate an editing
-session. Source guards refuse access, clear the file list and retain the pinned
-ATA identity and size. Detect and select the returned disk if its number changed,
-then use **Open HPA files** to verify the stored tree before retrying the operation.
+After an idle period, Windows may bring the disk online or the drive may return
+to its saved concealed capacity. If either condition is detected before a file
+operation starts, the app attempts **Open HPA files** once for the current session.
+It checks the same disk number, ATA serial, Windows disk identity, native capacity
+and HPA size, takes the disk offline, and verifies the stored files. The pending
+action then runs with the original selection and any unsaved text.
 
-File mutations are never automatically replayed after an error. An interrupted
-write requires checking which state committed. A stale capacity/identity refusal
-requires revalidating the source. Use the diagnostics to distinguish these cases.
+If recovery fails, inspect the log. If the disk number changed, use **Detect
+disks**, select the returned drive and use **Open HPA files**. An interrupted
+write requires reopening and checking the stored result before deciding whether
+to retry it.
 
 A process crash without a drive power reset can leave the HPA exposed. Automatic
 crash/restart reconcealment is not implemented. A saved power-on boundary is expected
@@ -264,8 +298,12 @@ coordinated erasure, permanent capacity restoration and NTFS extension.
 
 ## Limits and verification
 
-File contents are stored without encryption. To modify text contents, export,
-edit externally and import the replacement. Timestamps are stored internally and
+File contents are stored without encryption. The text editor supports UTF-8
+files up to 1 MiB, including ASCII and UTF-8 with a byte order mark. Other
+encodings without NUL bytes open read-only using the Windows code page. Export
+larger files or files containing NUL bytes for external editing. Editor reads
+and saves use process pipes without creating a plaintext working file.
+Timestamps are stored internally and
 used for ZIP entries; the file list displays Name, Type and Bytes. Imports, exports
 and operation logs can leave data or metadata on accessible host volumes.
 

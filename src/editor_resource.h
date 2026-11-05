@@ -1,0 +1,2 @@
+#define IDD_TEXT_EDITOR 102
+#define IDC_TEXT_BODY 1001

@@ -30,9 +30,14 @@ HANDLE OpenVaultRegion(const PhysicalStoreTarget& target,
         return INVALID_HANDLE_VALUE;
     };
     const auto bus = QueryBusType(handle);
-    if (!bus || *bus != BusTypeUsb || IsWindowsSystemDisk(target.disk) ||
-        !IsDiskOffline(handle))
+    if (!bus || *bus != BusTypeUsb || IsWindowsSystemDisk(target.disk))
         return refuse("direct access requires an offline USB non-system disk.");
+    const auto offline = QueryDiskOffline(handle);
+    if (!offline) return refuse("could not verify the Windows offline state.");
+    if (!*offline) {
+        std::cerr << "NTH_SESSION_NEEDS_OPEN\n";
+        return refuse("the USB disk is online; direct file access requires it to be offline.");
+    }
     alignas(4096) std::array<UCHAR, kIdentifySize> identify{};
     if (!RunIdentify(handle, identify)) return refuse("ATA identity unavailable.");
     if (NormalizeSerialForComparison(IdentifyString(identify, 10, 10)) !=
@@ -44,6 +49,8 @@ HANDLE OpenVaultRegion(const PhysicalStoreTarget& target,
     if (*native > 0x10000000ULL || !(IdentifyWord(identify, 82) & (1u << 10)))
         return refuse("this drive does not meet the supported HPA capacity/feature requirements.");
     if (current != *native) {
+        if (current < *native && *native - current == target.sizeMiB * 2048ULL)
+            std::cerr << "NTH_SESSION_NEEDS_OPEN\n";
         std::cerr << "  ATA current sectors: " << current << "\n"
                   << "  ATA native sectors: " << *native << "\n";
         return refuse("HPA storage is concealed or ATA capacity changed since opening. No file operation was started. Use Open HPA files again.");

@@ -44,7 +44,7 @@ try {
         & cmd.exe /d /c $inputBuild
         if ($LASTEXITCODE -ne 0) { throw 'Numeric input test build failed.' }
         Remove-Item -LiteralPath '.\test_numeric_edit.obj' -ErrorAction SilentlyContinue
-        $sessionBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_gui_vault_session.cpp /Fe:"{1}\test_gui_vault_session.exe" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $TestOutputDirectory
+        $sessionBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_gui_vault_session.cpp nothingthere.res /Fe:"{1}\test_gui_vault_session.exe" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $TestOutputDirectory
         & cmd.exe /d /c $sessionBuild
         if ($LASTEXITCODE -ne 0) { throw 'GUI vault session test build failed.' }
         Remove-Item -LiteralPath '.\test_gui_vault_session.obj' -ErrorAction SilentlyContinue
