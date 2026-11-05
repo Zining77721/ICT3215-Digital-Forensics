@@ -12,7 +12,7 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.5.1.exe
+.\NothingThereApp-v0.6.0.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as

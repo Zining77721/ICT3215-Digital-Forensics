@@ -1879,7 +1879,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.5.1", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.6.0", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2412,7 +2412,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.5.1",
+        L"NothingThere v0.6.0",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
