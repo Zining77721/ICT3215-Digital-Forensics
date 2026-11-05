@@ -1,4 +1,4 @@
-# NothingThere v0.5.1
+# NothingThere v0.6.0
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -18,7 +18,7 @@ Run from the project directory in PowerShell:
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.5.1.exe`: graphical interface.
+- `NothingThereApp-v0.6.0.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
