@@ -5,13 +5,25 @@ param(
     [string]$AtaSerial = '',
     [ValidatePattern('^[0-9A-F]{64}$')][string]$ResumeTarget,
     [switch]$Confirmed,
-    [switch]$WaitForReconnect
+    [switch]$WaitForReconnect,
+    [switch]$PasswordStdin
 )
 
 # Windows Storage handles NTFS relocation and partition resizing together.
 # No formatting, GPT conversion, or raw partition-table rewriting is performed.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:VaultPassword = ''
+$script:LegacyNoPassword = $false
+if ($PasswordStdin) {
+    $script:VaultPassword = [Console]::In.ReadLine()
+    if ([string]::IsNullOrEmpty($script:VaultPassword)) {
+        if ($Action -eq 'Create') { throw 'New vault creation requires an encryption password.' }
+        $script:LegacyNoPassword = $true
+    } elseif ($script:VaultPassword.Length -lt 12 -or $script:VaultPassword.Length -gt 128) {
+        throw 'A valid encrypted-vault password is required.'
+    }
+}
 
 function Invoke-NthBackend {
     param([string[]]$Arguments, [string]$InputText = '', [switch]$Store)
@@ -22,7 +34,19 @@ function Invoke-NthBackend {
         # Capture native stderr as diagnostic data, rather than printing the
         # same capacity failure on every reconnect poll. Exit code stays authoritative.
         $ErrorActionPreference = 'Continue'
-        $output = if ($InputText) { $InputText | & $exe @Arguments 2>&1 } else { & $exe @Arguments 2>&1 }
+        $previousSecret = [Environment]::GetEnvironmentVariable('NTH_VAULT_PASSWORD', 'Process')
+        $effectiveArguments = $Arguments
+        if ($Store -and $script:LegacyNoPassword) {
+            $effectiveArguments = @('--legacy-no-password') + $Arguments
+        } elseif ($Store) {
+            if ([string]::IsNullOrEmpty($script:VaultPassword)) { throw 'Encrypted HPA access requires a password.' }
+            [Environment]::SetEnvironmentVariable('NTH_VAULT_PASSWORD', $script:VaultPassword, 'Process')
+        }
+        try {
+            $output = if ($InputText) { $InputText | & $exe @effectiveArguments 2>&1 } else { & $exe @effectiveArguments 2>&1 }
+        } finally {
+            if ($Store -and !$script:LegacyNoPassword) { [Environment]::SetEnvironmentVariable('NTH_VAULT_PASSWORD', $previousSecret, 'Process') }
+        }
     } finally { $ErrorActionPreference = $previousPreference }
     $launchErrors = @($output | Where-Object {
         $_ -is [Management.Automation.ErrorRecord] -and
@@ -367,6 +391,10 @@ function Invoke-VaultWorkflow {
     $hiddenBytes = $HiddenMiB * 1MB
     if ($hiddenBytes -ge $initial.Ata.Native) { throw 'HPA storage must be smaller than the disk.' }
     if ($policy -and $policy.Mode -eq 'Hidden' -and [UInt64]$policy.HiddenMiB -ne $HiddenMiB) {
+        if ($Operation -in @('Plan','Prepare','Create')) {
+            $exposure = if ($policy.Exposed) { 'temporarily exposed and the disk may be offline' } else { 'concealed' }
+            throw "An existing $($policy.HiddenMiB) MiB HPA is recorded for this disk ($exposure). It cannot be overwritten with a different size. Open it, or set HPA size to $($policy.HiddenMiB) MiB and use Destroy & reclaim. After reclamation, choose any new size."
+        }
         throw 'HPA size does not match the saved persistent HPA. Enter its original size.'
     }
     try {
@@ -397,7 +425,10 @@ function Invoke-VaultWorkflow {
                             -InputText "RESTORE NATIVE PHYSICALDRIVE$Number" | Write-Host
                     }
                     Save-WorkflowStage $Number $Serial $Operation 'Verifying stored files before concealment' $HiddenMiB
-                    Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify') | Write-Host
+                    # Close must also be able to verify and safely conceal a
+                    # pre-v0.7 legacy vault. The backend emits an explicit
+                    # unencrypted warning and permits no mutation in this mode.
+                    Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify-for-close') | Write-Host
                     $check = Get-GuardedDisk $Number $Serial $identity
                     if ($check.Ata.Current -ne $initial.Ata.Native) { throw 'ATA capacity changed before concealment.' }
                     $command = if ($persistentKnown) { '--conceal-session' } else { '--create-hpa' }

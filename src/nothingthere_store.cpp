@@ -1,4 +1,5 @@
 #include "physical_store.h"
+#include "store_crypto.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -30,6 +31,7 @@ namespace {
 constexpr std::uint32_t kSectorSize = 512;
 constexpr std::uint32_t kLegacyVersion = 1;
 constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kEncryptedVersion = 3;
 constexpr std::uint64_t kFirstRecordSector = 2;
 constexpr std::size_t kMaxTextBytes = 1024 * 1024;
 
@@ -65,6 +67,15 @@ struct SnapshotRoot {
     std::uint32_t crc32;
     std::uint32_t reserved;
 };
+
+struct CryptoHeader {
+    char magic[8];
+    std::uint8_t salt[nthcrypto::kSaltBytes];
+    std::uint32_t pbkdf2Iterations;
+    std::uint8_t verifierNonce[nthcrypto::kNonceBytes];
+    std::uint8_t verifierTag[nthcrypto::kTagBytes];
+    std::uint8_t metadataHmac[nthcrypto::kHmacBytes];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(Superblock) == kSectorSize, "superblock must occupy one sector");
@@ -88,9 +99,13 @@ struct Node {
     std::uint32_t dataCrc32{};
     std::int64_t timestamp{};
     std::vector<Extent> extents;
+    nthcrypto::Nonce nonce{};
+    nthcrypto::Tag tag{};
 };
 
 constexpr std::size_t kInlineSnapshotBytes = sizeof(Superblock::reserved) - sizeof(SnapshotRoot);
+constexpr std::size_t kEncryptedInlineSnapshotBytes =
+    sizeof(Superblock::reserved) - sizeof(SnapshotRoot) - sizeof(CryptoHeader);
 constexpr std::size_t kMetadataPayload = kSectorSize - sizeof(std::uint64_t);
 
 std::uint64_t DataSectors(std::uint64_t bytes) {
@@ -138,6 +153,9 @@ std::string WinError(DWORD error) {
 }
 
 std::optional<PhysicalStoreTarget> g_physicalTarget;
+std::vector<std::uint8_t> g_storePassword;
+bool g_allowLegacyCloseVerification{};
+bool g_allowLegacyPhysicalAccess{};
 #ifdef NTH_STORE_TESTING
 struct TestRegion { std::string path; std::uint64_t base, count; };
 std::optional<TestRegion> g_testRegion;
@@ -352,6 +370,8 @@ std::string ParentPath(const std::string& path) {
 
 class Store {
 public:
+    ~Store() { nthcrypto::Wipe(encryptionKey_); }
+
     bool Create(const std::string& imagePath, std::uint64_t sizeMiB) {
         if (sizeMiB == 0 ||
             sizeMiB > std::numeric_limits<std::uint64_t>::max() / (1024ULL * 1024ULL)) {
@@ -363,17 +383,21 @@ public:
         super_ = {};
         const std::array<char, 8> magic{'N','T','H','F','S','1','\0','\0'};
         std::copy(magic.begin(), magic.end(), super_.magic);
-        super_.version = kVersion;
+        super_.version = g_storePassword.empty() ? kVersion : kEncryptedVersion;
         super_.sectorSize = kSectorSize;
         super_.totalSectors = image_.SectorCount();
         super_.nextFreeSector = kFirstRecordSector;
         super_.nextSequence = 1;
-        SetSnapshotRoot(super_, Serialize(nodes_), {});
+        if (super_.version == kEncryptedVersion && !InitialiseEncryption(super_)) return false;
+        const auto snapshot = Serialize(nodes_);
+        if (!SetSnapshotRoot(super_, snapshot, {})) return false;
         if (!WriteSuperblocks(super_)) return false;
         matchingRoots_ = {true, true};
         std::cout << "Created NothingThere filesystem image: " << imagePath << "\n"
                   << "  size: " << sizeMiB << " MiB\n"
-                  << "  sectors: " << super_.totalSectors << "\n";
+                  << "  sectors: " << super_.totalSectors << "\n"
+                  << "  encryption: " << (super_.version == kEncryptedVersion ?
+                      "AES-256-GCM (password required)" : "none") << "\n";
         return true;
     }
 
@@ -397,6 +421,19 @@ public:
             super_ = candidate;
             nodes_.clear(); metadataSectors_.clear();
             if (super_.totalSectors != image_.SectorCount() || super_.totalSectors < 128) continue;
+            if (super_.version == kEncryptedVersion) {
+                if (g_storePassword.empty()) {
+                    std::cerr << "This NTHFS3 vault is encrypted. Supply its password.\n";
+                    return false;
+                }
+                if (!UnlockEncryption(super_)) continue;
+            } else if (!g_storePassword.empty()) {
+                if (!g_allowLegacyCloseVerification) {
+                    std::cerr << "This is an unencrypted legacy vault, not an NTHFS3 encrypted vault.\n";
+                    return false;
+                }
+                std::cerr << "WARNING: legacy NTHFS1/NTHFS2 vault verified for concealment; its file contents remain unencrypted.\n";
+            }
             const bool loaded = super_.version == kLegacyVersion ?
                 (super_.nextFreeSector >= 2 && super_.nextFreeSector <= super_.totalSectors && Scan()) : LoadSnapshot();
             if (!loaded || !ValidateNodes(nodes_, metadataSectors_)) continue;
@@ -404,7 +441,8 @@ public:
             matchingRoots_[1] = two && std::memcmp(&*two, &candidate, sizeof(candidate)) == 0;
             return true;
         }
-        std::cerr << "No valid filesystem snapshot was found.\n";
+        std::cerr << (g_storePassword.empty() ? "No valid filesystem snapshot was found.\n" :
+            "Unlock failed: the password is incorrect or encrypted storage is damaged.\n");
         return false;
     }
 
@@ -482,6 +520,11 @@ public:
         for (auto& item : pending) {
             updated[item.path] = Node{false, 0, static_cast<std::uint64_t>(item.size),
                                      Crc32(item.data.data(), item.size), Now(), {}};
+            if (super_.version == kEncryptedVersion &&
+                !EncryptFileData(updated[item.path], item.data)) {
+                std::cerr << "Could not encrypt imported file. No files imported.\n";
+                return false;
+            }
             data.emplace(item.path, std::move(item.data));
         }
         if (!Commit(std::move(updated), data)) return false;
@@ -604,7 +647,12 @@ public:
         if (!ReadNodeData(found->second, original, true)) return false;
         auto updated = nodes_;
         updated[*path] = Node{false, 0, data.size(), Crc32(data.data(), data.size()), Now(), {}};
-        return Commit(std::move(updated), {{*path, data}});
+        auto stored = data;
+        if (super_.version == kEncryptedVersion && !EncryptFileData(updated[*path], stored)) {
+            std::cerr << "Could not encrypt the edited file.\n";
+            return false;
+        }
+        return Commit(std::move(updated), {{*path, std::move(stored)}});
     }
 
     bool Delete(const std::string& rawPath) {
@@ -683,8 +731,13 @@ public:
             }
             ++checked;
         }
-        std::cout << "VERIFY PASS - filesystem metadata, allocation bounds, and CRC-32 checked for "
-                  << checked << " live file(s).\n";
+        if (super_.version == kEncryptedVersion) {
+            std::cout << "VERIFY PASS - metadata HMAC, allocation bounds, AES-256-GCM tags, and CRC-32 checked for "
+                      << checked << " live file(s).\n";
+        } else {
+            std::cout << "VERIFY PASS - filesystem metadata, allocation bounds, and CRC-32 checked for "
+                      << checked << " live file(s).\n";
+        }
         return true;
     }
 
@@ -711,7 +764,104 @@ private:
 
     using Nodes = std::map<std::string, Node>;
 
-    static std::vector<std::uint8_t> Serialize(const Nodes& nodes) {
+    static CryptoHeader ReadCryptoHeader(const Superblock& value) {
+        CryptoHeader header{};
+        std::memcpy(&header, value.reserved + sizeof(value.reserved) - sizeof(header), sizeof(header));
+        return header;
+    }
+
+    static void WriteCryptoHeader(Superblock& value, const CryptoHeader& header) {
+        std::memcpy(value.reserved + sizeof(value.reserved) - sizeof(header), &header, sizeof(header));
+    }
+
+    static std::vector<std::uint8_t> PasswordCheckAad() {
+        constexpr char text[] = "NTHFS3-PASSWORD-CHECK-v1";
+        return {text, text + sizeof(text) - 1};
+    }
+
+    static std::vector<std::uint8_t> FileAad(const Node& node) {
+        constexpr char text[] = "NTHFS3-FILE-v1";
+        std::vector<std::uint8_t> bytes(text, text + sizeof(text) - 1);
+        Pack(bytes, node.dataSize);
+        Pack(bytes, node.dataCrc32);
+        return bytes;
+    }
+
+    static std::vector<std::uint8_t> MetadataAuthenticatedBytes(
+        const Superblock& value, const std::vector<std::uint8_t>& snapshot) {
+        constexpr char text[] = "NTHFS3-METADATA-v1";
+        std::vector<std::uint8_t> bytes(text, text + sizeof(text) - 1);
+        Pack(bytes, value.totalSectors);
+        Pack(bytes, value.nextSequence);
+        bytes.insert(bytes.end(), snapshot.begin(), snapshot.end());
+        return bytes;
+    }
+
+    bool InitialiseEncryption(Superblock& value) {
+        if (g_storePassword.size() < 12 || g_storePassword.size() > 1024) {
+            std::cerr << "The vault password must contain at least 12 UTF-8 bytes.\n";
+            return false;
+        }
+        CryptoHeader header{};
+        std::memcpy(header.magic, "NTHENC3", 7);
+        header.pbkdf2Iterations = nthcrypto::kDefaultPbkdf2Iterations;
+        nthcrypto::Salt salt{};
+        nthcrypto::Nonce nonce{};
+        if (!nthcrypto::Random(salt.data(), salt.size()) ||
+            !nthcrypto::Random(nonce.data(), nonce.size()) ||
+            !nthcrypto::DeriveKey(g_storePassword, salt, header.pbkdf2Iterations, encryptionKey_)) {
+            std::cerr << "Could not initialise Windows cryptography.\n";
+            return false;
+        }
+        std::memcpy(header.salt, salt.data(), salt.size());
+        std::memcpy(header.verifierNonce, nonce.data(), nonce.size());
+        std::vector<std::uint8_t> empty, ignored;
+        nthcrypto::Tag tag{};
+        if (!nthcrypto::Encrypt(encryptionKey_, nonce, empty, PasswordCheckAad(), ignored, tag)) {
+            std::cerr << "Could not create the password verifier.\n";
+            nthcrypto::Wipe(encryptionKey_);
+            return false;
+        }
+        std::memcpy(header.verifierTag, tag.data(), tag.size());
+        WriteCryptoHeader(value, header);
+        encrypted_ = true;
+        return true;
+    }
+
+    bool UnlockEncryption(const Superblock& value) {
+        const auto header = ReadCryptoHeader(value);
+        if (std::memcmp(header.magic, "NTHENC3", 7) != 0 ||
+            header.pbkdf2Iterations < 100000 || header.pbkdf2Iterations > 10000000) return false;
+        nthcrypto::Salt salt{};
+        nthcrypto::Nonce nonce{};
+        nthcrypto::Tag tag{};
+        std::memcpy(salt.data(), header.salt, salt.size());
+        std::memcpy(nonce.data(), header.verifierNonce, nonce.size());
+        std::memcpy(tag.data(), header.verifierTag, tag.size());
+        nthcrypto::Key candidate{};
+        if (!nthcrypto::DeriveKey(g_storePassword, salt, header.pbkdf2Iterations, candidate)) return false;
+        std::vector<std::uint8_t> empty, ignored;
+        if (!nthcrypto::Decrypt(candidate, nonce, empty, PasswordCheckAad(), tag, ignored)) {
+            nthcrypto::Wipe(candidate);
+            return false;
+        }
+        encryptionKey_ = candidate;
+        nthcrypto::Wipe(candidate);
+        encrypted_ = true;
+        return true;
+    }
+
+    bool EncryptFileData(Node& node, std::vector<std::uint8_t>& data) {
+        if (!encrypted_ || !nthcrypto::Random(node.nonce.data(), node.nonce.size())) return false;
+        std::vector<std::uint8_t> cipher;
+        if (!nthcrypto::Encrypt(encryptionKey_, node.nonce, data, FileAad(node), cipher, node.tag))
+            return false;
+        nthcrypto::Wipe(data);
+        data = std::move(cipher);
+        return true;
+    }
+
+    std::vector<std::uint8_t> Serialize(const Nodes& nodes) const {
         std::vector<std::uint8_t> bytes;
         Pack(bytes, static_cast<std::uint64_t>(nodes.size()));
         for (const auto& entry : nodes) {
@@ -722,12 +872,18 @@ private:
             Pack(bytes, static_cast<std::uint32_t>(node.extents.size()));
             bytes.insert(bytes.end(), entry.first.begin(), entry.first.end());
             for (const auto& extent : node.extents) { Pack(bytes, extent.start); Pack(bytes, extent.count); }
+            if (super_.version == kEncryptedVersion) {
+                bytes.insert(bytes.end(), node.nonce.begin(), node.nonce.end());
+                bytes.insert(bytes.end(), node.tag.begin(), node.tag.end());
+            }
         }
         return bytes;
     }
 
-    static void SetSnapshotRoot(Superblock& value, const std::vector<std::uint8_t>& bytes,
-                                const std::vector<std::uint64_t>& sectors) {
+    bool SetSnapshotRoot(Superblock& value, const std::vector<std::uint8_t>& bytes,
+                         const std::vector<std::uint64_t>& sectors) {
+        const auto crypto = value.version == kEncryptedVersion ?
+            std::optional<CryptoHeader>(ReadCryptoHeader(value)) : std::nullopt;
         std::memset(value.reserved, 0, sizeof(value.reserved));
         SnapshotRoot root{};
         std::memcpy(root.magic, "NTHMAP2", 8);
@@ -735,6 +891,15 @@ private:
         root.firstSector = sectors.empty() ? 0 : sectors.front();
         std::memcpy(value.reserved, &root, sizeof(root));
         if (sectors.empty()) std::memcpy(value.reserved + sizeof(root), bytes.data(), bytes.size());
+        if (crypto) {
+            auto updated = *crypto;
+            nthcrypto::Hmac hmac{};
+            if (!nthcrypto::ComputeHmac(encryptionKey_, MetadataAuthenticatedBytes(value, bytes), hmac))
+                return false;
+            std::memcpy(updated.metadataHmac, hmac.data(), hmac.size());
+            WriteCryptoHeader(value, updated);
+        }
+        return true;
     }
 
     bool LoadSnapshot() {
@@ -745,7 +910,9 @@ private:
             root.bytes > (super_.totalSectors - 2) * kMetadataPayload) return false;
         std::vector<std::uint8_t> bytes;
         if (!root.firstSector) {
-            if (root.bytes > kInlineSnapshotBytes) return false;
+            const auto inlineLimit = super_.version == kEncryptedVersion ?
+                kEncryptedInlineSnapshotBytes : kInlineSnapshotBytes;
+            if (root.bytes > inlineLimit) return false;
             bytes.assign(super_.reserved + sizeof(root), super_.reserved + sizeof(root) + root.bytes);
         } else {
             auto sector = root.firstSector;
@@ -767,6 +934,15 @@ private:
             std::cerr << "Filesystem metadata CRC mismatch.\n";
             return false;
         }
+        if (super_.version == kEncryptedVersion) {
+            const auto header = ReadCryptoHeader(super_);
+            nthcrypto::Hmac calculated{};
+            if (!nthcrypto::ComputeHmac(encryptionKey_, MetadataAuthenticatedBytes(super_, bytes), calculated) ||
+                !nthcrypto::ConstantTimeEqual(calculated.data(), header.metadataHmac, calculated.size())) {
+                std::cerr << "Encrypted filesystem metadata authentication failed.\n";
+                return false;
+            }
+        }
         std::size_t position{};
         std::uint64_t count{};
         if (!Unpack(bytes, position, count) || count > bytes.size() / 32) return false;
@@ -785,6 +961,13 @@ private:
                 Extent range{};
                 if (!Unpack(bytes, position, range.start) || !Unpack(bytes, position, range.count)) return false;
                 node.extents.push_back(range);
+            }
+            if (super_.version == kEncryptedVersion) {
+                if (node.nonce.size() + node.tag.size() > bytes.size() - position) return false;
+                std::memcpy(node.nonce.data(), bytes.data() + position, node.nonce.size());
+                position += node.nonce.size();
+                std::memcpy(node.tag.data(), bytes.data() + position, node.tag.size());
+                position += node.tag.size();
             }
             node.dataSector = node.extents.empty() ? 0 : node.extents.front().start;
             if (!nodes_.emplace(std::move(path), std::move(node)).second) return false;
@@ -883,7 +1066,9 @@ private:
             node.dataSector = node.extents.empty() ? 0 : node.extents.front().start;
         }
         const auto snapshot = Serialize(updated);
-        const auto metadataCount = snapshot.size() <= kInlineSnapshotBytes ? 0 :
+        const auto inlineLimit = super_.version == kEncryptedVersion ?
+            kEncryptedInlineSnapshotBytes : kInlineSnapshotBytes;
+        const auto metadataCount = snapshot.size() <= inlineLimit ? 0 :
             snapshot.size() / kMetadataPayload + (snapshot.size() % kMetadataPayload != 0);
         std::vector<Extent> metadataRanges;
         if (!Allocate(free, metadataCount, metadataRanges)) return NoSpace();
@@ -940,8 +1125,12 @@ private:
         }
         if (!image_.Flush()) return WriteFailure();
         auto next = super_;
-        next.version = kVersion; next.nextFreeSector = 2; ++next.nextSequence;
-        SetSnapshotRoot(next, snapshot, metadata);
+        // A v1 journal upgrades to the reusable v2 layout. An encrypted v3
+        // vault must remain v3 after every metadata-only or file transaction;
+        // downgrading this marker would disable encryption on the next command.
+        next.version = super_.version == kLegacyVersion ? kVersion : super_.version;
+        next.nextFreeSector = 2; ++next.nextSequence;
+        if (!SetSnapshotRoot(next, snapshot, metadata)) return WriteFailure();
         if (!WriteSuperblocks(next)) return WriteFailure();
         super_ = next; nodes_ = std::move(updated); metadataSectors_ = std::move(metadata);
         matchingRoots_ = {true, true};
@@ -954,7 +1143,8 @@ private:
         std::memcpy(&value, sector.data(), sizeof(value));
         const std::array<char, 8> magic{'N','T','H','F','S','1','\0','\0'};
         if (!std::equal(magic.begin(), magic.end(), value.magic) ||
-            (value.version != kLegacyVersion && value.version != kVersion) || value.sectorSize != kSectorSize) {
+            (value.version != kLegacyVersion && value.version != kVersion &&
+             value.version != kEncryptedVersion) || value.sectorSize != kSectorSize) {
             return std::nullopt;
         }
         const auto stored = value.crc32;
@@ -1086,6 +1276,16 @@ private:
             }
         }
         if (offset != data.size()) return false;
+        if (super_.version == kEncryptedVersion) {
+            std::vector<std::uint8_t> plain;
+            if (!nthcrypto::Decrypt(encryptionKey_, node.nonce, data, FileAad(node), node.tag, plain)) {
+                nthcrypto::Wipe(data);
+                std::cerr << "Encrypted file authentication failed.\n";
+                return false;
+            }
+            nthcrypto::Wipe(data);
+            data = std::move(plain);
+        }
         if (verifyCrc && Crc32(data.data(), data.size()) != node.dataCrc32) {
             std::cerr << "File data CRC mismatch.\n";
             return false;
@@ -1099,11 +1299,13 @@ private:
     std::vector<std::uint64_t> metadataSectors_;
     std::array<bool, 2> matchingRoots_{};
     bool writeFailed_{};
+    bool encrypted_{};
+    nthcrypto::Key encryptionKey_{};
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere custom filesystem v0.5.1\n\n"
-              << "Direct: --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
+    std::cout << "NothingThere encrypted filesystem v0.7.3\n\n"
+              << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
               << "  " << executable << " mkdir IMAGE /PATH\n"
@@ -1121,6 +1323,56 @@ void Usage(const char* executable) {
 
 #ifndef NTH_STORE_TESTING
 int main(int argc, char** argv) {
+    struct PasswordCleanup {
+        ~PasswordCleanup() { nthcrypto::Wipe(g_storePassword); }
+    } passwordCleanup;
+
+    std::vector<std::string> normalizedArguments;
+    for (int index = 0; index < argc; ++index) normalizedArguments.emplace_back(argv[index]);
+    bool passwordFromStdin = false;
+    if (normalizedArguments.size() > 1 && normalizedArguments[1] == "--password-stdin") {
+        passwordFromStdin = true;
+        normalizedArguments.erase(normalizedArguments.begin() + 1);
+    } else if (normalizedArguments.size() > 1 && normalizedArguments[1] == "--legacy-no-password") {
+        g_allowLegacyPhysicalAccess = true;
+        normalizedArguments.erase(normalizedArguments.begin() + 1);
+    }
+    std::vector<char*> normalizedPointers;
+    for (auto& value : normalizedArguments) normalizedPointers.push_back(value.data());
+    argc = static_cast<int>(normalizedPointers.size());
+    argv = normalizedPointers.data();
+
+    if (passwordFromStdin) {
+        if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 1;
+        std::string header;
+        if (!std::getline(std::cin, header) || header.rfind("NTHPASS1 ", 0) != 0) {
+            std::cerr << "Encrypted vault password input is missing or invalid.\n";
+            return 1;
+        }
+        try {
+            std::size_t consumed = 0;
+            const auto length = std::stoul(header.substr(9), &consumed, 10);
+            if (consumed != header.size() - 9 || length < 12 || length > 1024) throw std::out_of_range("password");
+            g_storePassword.resize(length);
+            if (!std::cin.read(reinterpret_cast<char*>(g_storePassword.data()), length)) {
+                std::cerr << "Encrypted vault password input was incomplete.\n";
+                return 1;
+            }
+        } catch (...) {
+            std::cerr << "The vault password must contain between 12 and 1024 UTF-8 bytes.\n";
+            return 1;
+        }
+    } else {
+        DWORD required = GetEnvironmentVariableA("NTH_VAULT_PASSWORD", nullptr, 0);
+        if (required > 1 && required <= 1025) {
+            std::vector<char> secret(required);
+            if (GetEnvironmentVariableA("NTH_VAULT_PASSWORD", secret.data(), required) == required - 1)
+                g_storePassword.assign(secret.begin(), secret.end() - 1);
+            SecureZeroMemory(secret.data(), secret.size());
+            SetEnvironmentVariableA("NTH_VAULT_PASSWORD", nullptr);
+        }
+    }
+
     std::vector<std::string> rewritten;
     std::vector<char*> pointers;
     if (argc >= 8 && std::string(argv[1]) == "--disk") {
@@ -1133,9 +1385,23 @@ int main(int argc, char** argv) {
             const auto mib = std::stoull(size);
             if (number > 63 || mib == 0 || mib > 131071 || std::string(argv[6]).empty()) return 1;
             g_physicalTarget = PhysicalStoreTarget{static_cast<unsigned>(number), mib, argv[6]};
+            if (g_storePassword.empty() && !g_allowLegacyPhysicalAccess) {
+                std::cerr << "Direct HPA storage requires --password-stdin.\n";
+                return 1;
+            }
             rewritten = {argv[0], argv[7], "physical HPA storage"};
             for (int i = 8; i < argc; ++i) rewritten.emplace_back(argv[i]);
-            if (rewritten[1] == "create") rewritten.push_back(size);
+            if (rewritten[1] == "create") {
+                if (g_allowLegacyPhysicalAccess) {
+                    std::cerr << "New physical vaults require an encryption password. Blank-password mode is only for existing legacy vaults.\n";
+                    return 1;
+                }
+                rewritten.push_back(size);
+            }
+            if (rewritten[1] == "verify-for-close") {
+                g_allowLegacyCloseVerification = true;
+                rewritten[1] = "verify";
+            }
             for (auto& value : rewritten) pointers.push_back(value.data());
             argc = static_cast<int>(pointers.size());
             argv = pointers.data();

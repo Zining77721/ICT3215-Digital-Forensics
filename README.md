@@ -1,4 +1,4 @@
-# NothingThere v0.6.0
+# NothingThere v0.7.3
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,21 +12,29 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.6.0.exe
+.\NothingThereApp-v0.7.3.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.6.0.exe`: graphical interface.
+- `NothingThereApp-v0.7.3.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
-- `export_zip.ps1`: compressed file-tree export.
+- `export_zip.ps1`: verified private 7z export with encrypted headers and contents.
+- `third_party/SharpZipLib/`: MIT-licensed inner AES ZIP writer and licence.
+- `third_party/7-Zip/`: bundled 7-Zip writer, runtime library, licence and readme.
 
 Windows Storage PowerShell and the BitLocker WMI provider are required for disk
 preparation. Child PowerShell processes use `RemoteSigned` for the bundled local
 scripts; machine policy and Group Policy remain authoritative.
+
+NothingThere uses parts of 7-Zip, which is licensed under the GNU LGPL with
+additional components described in its bundled `License.txt`. Source and upstream
+information are available at [7-zip.org](https://www.7-zip.org/). SharpZipLib is
+distributed under the MIT licence. The corresponding licence files ship beside
+the runtime dependencies.
 
 The build writes application executables to the root and compiled tests to
 `tests/bin/`. `-OutputDirectory` and `-TestOutputDirectory` override those locations.
@@ -77,13 +85,17 @@ leaves their normal area unformatted.
    verifies the boundary, takes the disk offline and initialises the filesystem
    in the reserved final sectors. An existing filesystem is protected against
    accidental reinitialisation.
+   Enter and confirm a strong password of at least 12 printable ASCII characters
+   when prompted. This creates an
+   encrypted NTHFS3 vault; the password is not stored on disk and cannot be reset.
 4. Manage files in the open editing session. Source and export files should be
    on another accessible volume because the selected disk's NTFS volume is offline.
    Successful file edits are saved immediately.
 5. Click **Close & conceal HPA**. The workflow verifies stored files, applies the
    saved hidden boundary and checks ATA, driver, Windows and available SCSI capacity
    views before bringing the normal NTFS volume online.
-6. To access the stored files again, click **Open HPA files**. The app derives the
+6. To access the stored files again, click **Open HPA files** and enter the same
+   password. The app derives the
    reserved size from the active HPA boundary or a matching saved receipt, verifies
    the filesystem and fills **HPA size** automatically. Disk identity and size are
    pinned during editing and remain pinned while a Close is incomplete.
@@ -145,7 +157,7 @@ including collision checks against collapsed contents.
 | **Delete** | Deletes the selected file or empty folder. |
 | **View / edit selected .txt** | Opens the CRC-verified file in a separate editor. **Save to HPA** replaces the same file and refreshes the list. Closing with unsaved edits prompts before discarding them. |
 | **Export copy** | Saves a copy of the selected file to an accessible volume. |
-| **Export all as ZIP** | Exports the complete current tree, including empty files and folders, to one compressed archive. |
+| **Export private 7z** | Exports the complete current tree inside a 7z AES-256 container with encrypted headers. Neither original names nor contents can be listed without the current vault password. |
 
 For **Create folder** and **Import file**, a selected folder is the destination.
 A selected file uses its parent folder; no selection uses root. Click empty list
@@ -162,9 +174,55 @@ Moves refuse occupied destinations and placing a folder inside itself or its
 descendants. Escape, right-click or dropping outside the list cancels a move.
 Dropping into the current parent leaves the item in place.
 
+## Encryption and password behaviour
+
+New physical HPA vaults created by v0.7.3 use NTHFS3. Every file is encrypted
+independently with AES-256-GCM. A 256-bit key is derived from the password and a
+random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
+file has a random 96-bit nonce and a 128-bit authentication tag. Files are
+decrypted only after their tag verifies. The metadata snapshot is protected by
+HMAC-SHA256, so unauthorised changes are detected.
+
+File contents and signatures are ciphertext in the HPA. A raw disk viewer or
+forensic acquisition can still reveal that a NothingThere vault exists and can
+see current paths, logical sizes, timestamps and allocation metadata. This
+version protects file contents, not metadata secrecy or plausible deniability.
+The password is supplied through standard input to the GUI workflow and is never
+placed on its command line or in its audit log. It remains in process memory only
+while the vault is open and is cleared after a successful close or application exit.
+
+| Stored information | Protection in the HPA |
+| --- | --- |
+| File payload bytes and recognizable signatures | AES-256-GCM encrypted independently per file |
+| File integrity | 128-bit GCM authentication tag plus CRC-32 verification |
+| Password | Never stored; a key is derived with PBKDF2-HMAC-SHA256, a random 128-bit salt and 600,000 iterations |
+| Filenames, paths, logical sizes, timestamps and allocation extents | Readable metadata, but covered by HMAC-SHA256 against undetected modification |
+| Per-file 96-bit nonces, GCM tags, vault salt and iteration count | Stored openly as required cryptographic parameters; they do not reveal the key |
+| Deleted/replaced HPA sectors | May retain old ciphertext until reused; plaintext file bytes were not written there by NTHFS3 |
+| Individual exported copies and original source files | Plaintext outside the HPA and outside this protection boundary |
+
+Accordingly, general hex editors, Autopsy, file carvers and signature scanners can
+identify the vault and its metadata but cannot directly reconstruct an encrypted
+payload. This conclusion assumes a strong password, correct implementation and no
+plaintext copy elsewhere; password guessing, live-memory capture or an implementation
+flaw remain distinct attack paths.
+
+Existing NTHFS1 v1/v2 vaults are unencrypted. v0.7.3 refuses to treat one as an
+encrypted vault; export any required data, erase/reclaim that old vault, and
+create a new password-protected vault. Merely opening an old vault does not
+encrypt it. **Close & conceal HPA** can verify and conceal an already-open legacy
+vault so it is not stranded exposed; the console displays an explicit warning
+that its contents remain unencrypted. When opening or closing a known legacy
+vault, leave the password field blank to select explicit legacy mode. Blank is
+never accepted when creating a new vault. Source files and exported copies outside the HPA are also ordinary
+plaintext files and must be handled separately.
+
+See [Encryption verification](docs/ENCRYPTION_VERIFICATION.md) for the exact
+functional and raw-byte acceptance procedure.
+
 ## Storage allocation and compatibility
 
-NTHFS1 format v2 stores data in reusable sector extents. A file can occupy several
+NTHFS3 uses the same reusable sector allocator as NTHFS1 format v2. A file can occupy several
 separate free ranges. Deletion and successful replacement release allocations
 for subsequent imports. The console reports allocated/free sectors and free bytes.
 Releasing storage does not securely erase its contents.
@@ -175,7 +233,8 @@ reserves space for a subsequent metadata commit so a full store can still delete
 entries. Replacements require temporary free space for their new contents while
 the committed contents remain intact.
 
-The reader supports NTHFS1 v1 stores. Reading preserves their format; a successful
+File-backed developer images can still use NTHFS1 for compatibility tests. The
+reader supports NTHFS1 v1 stores. Reading preserves their format; a successful
 edit validates their live data and upgrades them to v2 before releasing allocations.
 Upgraded stores require a format-v2-capable backend. A completely full v1 store
 with metadata too large to fit inline may lack safe upgrade space. Export and
@@ -263,18 +322,25 @@ layout, capacity and complete zero checks. Changed data, size or identity preven
 extension. Successful extension clears the checkpoint. `operation-N.json` is a
 diagnostic record; the HPA receipt supplies the guarded reclamation state.
 
-## ZIP export
+## Private 7z export
 
-**Export all as ZIP** asks for a destination and reports **ZIP EXPORT PASS** after
-publishing a complete archive. It preserves the live hierarchy, filenames, empty
-folders/files and timestamps within ZIP's supported range. Contents are CRC-checked.
+**Export private 7z** asks for a destination and reports **PRIVATE 7Z EXPORT PASS**
+after publishing a complete archive. It uses the current encrypted-vault password,
+so no password is placed on a command line or in the log. It preserves the live
+hierarchy, filenames, empty folders/files and supported timestamps. Contents are
+authenticated by the inner WinZip AES-256 layer and were already authenticated and
+CRC-checked while being read from NTHFS3. The outer 7z AES-256 layer encrypts its
+header, hiding the inner archive name and all original metadata until unlocked.
 The editing session stays open and the normal volume stays offline.
 
 The backend holds the source exclusively while streaming a verified snapshot to
-`export_zip.ps1`. The helper creates a compressed staging archive beside the
-destination and publishes it only after successful completion. Failure removes
-the owned staging file and preserves an existing destination. Files are checked
-one at a time in memory.
+`export_zip.ps1`. SharpZipLib first produces an already encrypted inner archive;
+the bundled 7-Zip writer then wraps it in a header-encrypted 7z container. Failure
+removes owned staging data and preserves an existing destination. No plaintext
+file data or extracted working directory is written. Use 7-Zip to open the outer
+archive, then open `Protected contents.zip`; both layers use the same vault password.
+The two layers deliberately trade one extra open/extract step for filename privacy
+without placing plaintext files on disk during export.
 
 ## Command-line filesystem access
 

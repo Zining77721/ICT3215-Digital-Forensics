@@ -1,4 +1,4 @@
-# NothingThere v0.5.1 architecture
+# NothingThere v0.7.3 architecture
 
 ## Components
 
@@ -7,13 +7,14 @@
 | `src/nothingthere_gui.cpp` | Win32 interface, disk selection, folder tree, file actions and serial asynchronous task execution |
 | `disk_workflow.ps1` | Disk/layout validation, NTFS sizing, preparation, opening, concealment, reconnect handling and reclamation |
 | `src/ata_reader_test.cpp` | `nothingthere.exe`: ATA identity/capacity operations, capacity refresh, USB mapping/cycling and verified zeroing |
-| `src/nothingthere_store.cpp` | `nothingthere-store.exe`: NTHFS1 filesystem and sector allocation |
+| `src/nothingthere_store.cpp` | `nothingthere-store.exe`: NTHFS1/NTHFS3 filesystem, authenticated encryption and sector allocation |
+| `src/store_crypto.h` | Windows CNG PBKDF2, AES-256-GCM, HMAC-SHA256 and secure-memory helpers |
 | `src/physical_store.h` | Exclusive physical-region opening and independent source/boundary guards |
 | `src/ata_transport.h` | ATA/SAT identity, capacity, sector transfer and cache flushing |
 | `src/capacity_refresh.h` | Windows/driver/SCSI capacity refresh and verification |
 | `src/usb_cycle.h` | Selected-adapter port mapping, validation and cycling |
 | `src/numeric_edit.h` | Numeric HPA-size input validation |
-| `export_zip.ps1` | Verified snapshot streaming into a compressed ZIP archive |
+| `export_zip.ps1` | Verified snapshot streaming into a header-encrypted private 7z archive |
 
 The GUI delegates disk workflows to PowerShell and file operations to the native
 filesystem backend. The filesystem's bounded sector interface supports physical
@@ -52,9 +53,30 @@ the result, takes the disk offline and rechecks the boundary before initialising
 NTHFS1. The backend protects an existing filesystem against reinitialisation.
 RAW disks supply an unformatted normal area and a bounded reserved region.
 
-## NTHFS1 format and allocation
+## NTHFS3 encryption
 
-The writable format is NTHFS1 v2, with 512-byte sectors:
+Physical vault creation requires a password and writes format version 3. Windows
+CNG derives a 256-bit key with PBKDF2-HMAC-SHA256, a random 128-bit salt and
+600,000 iterations. The superblock stores only the salt, iteration count and an
+AES-GCM password-verification tag; it never stores the password or derived key.
+
+Each file is encrypted independently with AES-256-GCM and a random 96-bit nonce.
+Its logical size and CRC are authenticated as associated data, and its nonce and
+128-bit tag are stored in the metadata node. The metadata snapshot remains
+readable but is authenticated with HMAC-SHA256. Consequently raw acquisition can
+identify the format and enumerate paths/sizes, but cannot recover file contents
+or forge accepted data without the password. This is content confidentiality and
+integrity, not metadata encryption or plausible deniability.
+
+The GUI sends the password over redirected standard input. Direct store commands
+use a length-framed binary prefix so file-edit payloads cannot be confused with
+the password. Workflow PowerShell processes pass the secret to their immediate
+native child in a process-scoped environment entry and restore the parent value
+immediately afterward. Passwords are excluded from command lines and audit logs.
+
+## NTHFS1/NTHFS3 format and allocation
+
+NTHFS1 v2 and encrypted NTHFS3 use 512-byte sectors:
 
 | Region | Contents |
 | --- | --- |
@@ -69,7 +91,7 @@ use linked metadata blocks containing an 8-byte next-sector pointer and 504
 payload bytes per sector.
 
 Each node records its type, full path, logical size, timestamp, content CRC and
-file extents. Opening validates the snapshot CRC, chain termination, path
+file extents; NTHFS3 also records its nonce and authentication tag. Opening validates the snapshot CRC, HMAC when encrypted, chain termination, path
 hierarchy, extent lengths, allocation bounds and overlaps. The sector allocator
 derives free ranges from the committed live data and metadata. A file can span
 multiple ranges, so separated holes remain usable.
@@ -106,7 +128,8 @@ interruption behaviour requires hardware acceptance.
 
 ### Format compatibility
 
-The reader supports NTHFS1 versions 1 and 2. Read-only opening preserves the
+The reader supports NTHFS1 versions 1 and 2 for file-backed compatibility and
+NTHFS3 for password-protected physical use. Read-only opening preserves the
 source. A successful edit of a v1 store checks its live data and publishes v2
 metadata before its allocation can be reused. Upgraded stores require a
 format-v2-capable backend.
@@ -209,7 +232,7 @@ resume. Successful extension clears the checkpoint. A failed wipe cannot authori
 extension. `operation-N.json` records diagnostic stages independently of this
 receipt-based recovery policy.
 
-## ZIP export
+## Private 7z export
 
 `ExportStream` holds the filesystem source exclusively, walks its live nodes and
 CRC-checks each file. It sends framed metadata/data through a binary pipe using
@@ -217,12 +240,14 @@ CRC-checks each file. It sends framed metadata/data through a binary pipe using
 not contaminate the stream.
 
 `export_zip.ps1` drains diagnostics, decodes stored names and checks relative paths.
-It creates a compressed .NET `ZipArchive` in a staging file beside the destination,
-requires the complete stream and successful backend exit, then publishes the
-archive. Failure removes the owned staging archive and preserves an existing
-output. Directory entries preserve empty folders, and timestamps are bounded to
-ZIP's supported range. The source remains open for the snapshot and unchanged by
-export; file contents use per-file memory buffering.
+SharpZipLib creates a WinZip AES-256 inner archive while each verified file streams
+through memory. The bundled 7-Zip writer then encrypts that entire archive inside a
+7z AES-256 container with header encryption enabled. Consequently neither original
+paths nor contents are available before the outer password is supplied. No plaintext
+file staging directory is created. The helper requires the complete source stream,
+successful backend exit and successful outer writer before atomic publication.
+Failure removes owned staging data and preserves an existing output. The source
+remains open for the snapshot and unchanged by export.
 
 ## Verification and operational limits
 
@@ -239,4 +264,6 @@ and device interruption require the [hardware acceptance checklist](HARDWARE_TES
 A workflow failure leaves the disk offline where identity can still be verified.
 Completed partition shrinking is not automatically rolled back. File-transaction
 recovery does not provide automatic HPA reconcealment after an application crash.
-Contents are unencrypted, and host exports or operation logs can leave traces.
+HPA file contents and private 7z exports are encrypted. Individual exported copies
+remain plaintext, and source files, application memory or host artefacts can still
+leave traces outside the HPA.

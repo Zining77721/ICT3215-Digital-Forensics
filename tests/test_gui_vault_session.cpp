@@ -838,7 +838,7 @@ void TestIdleSessionRecovery() {
     Check(!CanResumeFileOperation(save, failed), "interrupted write became retryable");
     failed.exitCode = 1;
     failed.output = refusal;
-    save.display = L"Export all HPA files as ZIP";
+    save.display = L"Export all HPA files as private 7z";
     Check(CanResumeFileOperation(save, failed), "ZIP source guard did not permit recovery");
 }
 
@@ -946,8 +946,8 @@ int main() {
         Check(FormatConsoleOutput(opened, L"Stored /vault/NTH_VAULT_DESTROYED.txt\n") ==
             L"Stored /vault/NTH_VAULT_DESTROYED.txt\n", "console wording changed a user path");
         TaskResult zipExport = opened;
-        zipExport.display = L"Export all HPA files as ZIP";
-        Check(!HasWorkflowMarker(zipExport, L"Saved ZIP: C:\\NTH_VAULT_DESTROYED.zip\n", L"NTH_VAULT_DESTROYED"),
+        zipExport.display = L"Export all HPA files as private 7z";
+        Check(!HasWorkflowMarker(zipExport, L"Saved 7z: C:\\NTH_VAULT_DESTROYED.7z\n", L"NTH_VAULT_DESTROYED"),
             "ZIP destination retargeted session state");
         Check(!HasWorkflowMarker(preview, L"NTH_VAULT_DESTROYED\n", L"NTH_VAULT_DESTROYED"),
             "preview content supplied a workflow marker");
@@ -963,7 +963,7 @@ int main() {
         const std::wstring invalidSession = L"NTH_DIRECT_SESSION_INVALID\r\nREFUSED: HPA storage is concealed again.\r\n";
         Check(DirectSessionWasLost(importRefused, invalidSession), "refused direct source left the session active");
         TaskResult zipRefused = importRefused;
-        zipRefused.display = L"Export all HPA files as ZIP";
+        zipRefused.display = L"Export all HPA files as private 7z";
         zipRefused.exitCode = 1;
         Check(DirectSessionWasLost(zipRefused, invalidSession), "ZIP wrapper lost source invalidation");
         TaskResult successfulPreview = preview;

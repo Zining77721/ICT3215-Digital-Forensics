@@ -4,11 +4,30 @@ param(
     [Parameter(Mandatory=$true,ParameterSetName='Direct')][ValidateRange(1,131071)][UInt64]$SizeMiB,
     [Parameter(Mandatory=$true,ParameterSetName='Direct')][ValidateNotNullOrEmpty()][string]$AtaSerial,
     [Parameter(Mandatory=$true,ParameterSetName='Image')][ValidateNotNullOrEmpty()][string]$ImagePath,
-    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$OutputPath
+    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$OutputPath,
+    [switch]$PasswordStdin,
+    [switch]$ArchivePasswordStdin
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$vaultPassword = ''
+$legacyNoPassword = $false
+if ($PasswordStdin) {
+    $vaultPassword = [Console]::In.ReadLine()
+    if ([string]::IsNullOrEmpty($vaultPassword)) { $legacyNoPassword = $true }
+    elseif ($vaultPassword.Length -lt 12 -or $vaultPassword.Length -gt 128) {
+        throw 'A valid encrypted-vault password is required.'
+    }
+}
+$archivePassword = ''
+if ($ArchivePasswordStdin) {
+    $archivePassword = [Console]::In.ReadLine()
+    if ([string]::IsNullOrEmpty($archivePassword) -or $archivePassword.Length -lt 12 -or
+        $archivePassword.Length -gt 128) { throw 'A ZIP password of 12 to 128 characters is required.' }
+} elseif ($PSCmdlet.ParameterSetName -eq 'Direct') {
+    $archivePassword = $vaultPassword
+}
 
 function Quote-NativeArgument([string]$Value) {
     $quoted = [Text.StringBuilder]::new()
@@ -28,15 +47,24 @@ function Quote-NativeArgument([string]$Value) {
 }
 
 $process = $null
+$archiver = $null
 $errors = $null
 $reader = $null
 $archive = $null
 $file = $null
-$staged = $null
+$stagingRoot = $null
+$innerZip = $null
+$outerStaged = $null
 $ownsStaged = $false
+$ownsStagingRoot = $false
 try {
-    Add-Type -AssemblyName System.IO.Compression
+    $zipLibrary = Join-Path $PSScriptRoot 'third_party\SharpZipLib\ICSharpCode.SharpZipLib.dll'
+    if (!(Test-Path -LiteralPath $zipLibrary -PathType Leaf)) { throw 'The AES ZIP library is missing.' }
+    [void][Reflection.Assembly]::LoadFrom($zipLibrary)
     $destination = [IO.Path]::GetFullPath($OutputPath)
+    if ([string]::IsNullOrEmpty($archivePassword)) {
+        throw 'Private 7z export requires a password. A blank-password legacy vault cannot create a protected archive.'
+    }
     if ($PSCmdlet.ParameterSetName -eq 'Image') {
         $source = [IO.Path]::GetFullPath($ImagePath)
         if ($source.Equals($destination,[StringComparison]::OrdinalIgnoreCase)) {
@@ -45,16 +73,27 @@ try {
         $arguments = @('export-stream',$source)
     } else {
         $arguments = @('--disk',"$DiskNumber",'--size-mib',"$SizeMiB",'--serial',$AtaSerial,'export-stream')
+        if ($legacyNoPassword) { $arguments = @('--legacy-no-password') + $arguments }
     }
     $backend = Join-Path $PSScriptRoot 'nothingthere-store.exe'
     if (!(Test-Path -LiteralPath $backend -PathType Leaf)) { throw 'The filesystem backend is missing.' }
 
-    # Only a compressed staging archive is created. No extracted working folder
-    # or uncompressed temporary file is written. Publish only after full success.
-    $staged = $destination + '.' + [guid]::NewGuid().ToString('N') + '.partial'
-    $file = [IO.FileStream]::new($staged,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    # The inner ZIP is already AES-256 encrypted. It is wrapped in a 7z AES-256
+    # container with encrypted headers, so original names and data are both hidden.
+    # No plaintext working files or extracted directory are written.
+    $identifier = [guid]::NewGuid().ToString('N')
+    $stagingRoot = $destination + '.' + $identifier + '.staging'
+    [IO.Directory]::CreateDirectory($stagingRoot) | Out-Null
+    $ownsStagingRoot = $true
+    $innerZip = Join-Path $stagingRoot 'Protected contents.zip'
+    $outerStaged = $destination + '.' + $identifier + '.partial'
+    $file = [IO.FileStream]::new($innerZip,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     $ownsStaged = $true
-    $archive = [IO.Compression.ZipArchive]::new($file,[IO.Compression.ZipArchiveMode]::Create,$true,[Text.Encoding]::UTF8)
+    $archive = [ICSharpCode.SharpZipLib.Zip.ZipOutputStream]::new($file)
+    $archive.IsStreamOwner = $false
+    $archive.UseZip64 = [ICSharpCode.SharpZipLib.Zip.UseZip64]::Dynamic
+    $archive.SetLevel(9)
+    if (![string]::IsNullOrEmpty($archivePassword)) { $archive.Password = $archivePassword }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $backend
     $info.Arguments = ($arguments | ForEach-Object { Quote-NativeArgument $_ }) -join ' '
@@ -62,6 +101,7 @@ try {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    if (![string]::IsNullOrEmpty($vaultPassword)) { $info.EnvironmentVariables['NTH_VAULT_PASSWORD'] = $vaultPassword }
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     if (!$process.Start()) { throw 'Could not start ZIP source reader.' }
@@ -96,23 +136,25 @@ try {
         if ($name.StartsWith('/') -or $name.Contains('\') -or $name.Contains([char]0) -or
             $name -match '^[A-Za-z]:' -or @($parts | Where-Object { $_ -in @('','.','..') }).Count -gt 0 -or
             ($directory -eq 1) -ne $name.EndsWith('/')) { throw 'Unsafe or invalid ZIP entry path.' }
-        $entry = $archive.CreateEntry($name,[IO.Compression.CompressionLevel]::Optimal)
+        $entry = [ICSharpCode.SharpZipLib.Zip.ZipEntry]::new($name)
+        $entry.IsUnicodeText = $true
         try { $date = $epoch.AddSeconds($timestamp) } catch { $date = $minimumDate }
         if ($date -lt $minimumDate) { $date = $minimumDate }
         if ($date -gt $maximumDate) { $date = $maximumDate }
-        $entry.LastWriteTime = $date
-        if ($directory -eq 1) { $entry.ExternalAttributes = 16; $directories++; continue }
-        $content = $entry.Open()
-        try {
-            [UInt64]$remaining = $length
-            while ($remaining -gt 0) {
-                $requested = [int][Math]::Min([UInt64]$buffer.Length,$remaining)
-                $read = $reader.BaseStream.Read($buffer,0,$requested)
-                if ($read -eq 0) { throw 'Incomplete ZIP file data.' }
-                $content.Write($buffer,0,$read)
-                $remaining -= [UInt64]$read
-            }
-        } finally { $content.Dispose() }
+        $entry.DateTime = $date.UtcDateTime
+        $entry.Size = [Int64]$length
+        if ($directory -eq 0 -and ![string]::IsNullOrEmpty($archivePassword)) { $entry.AESKeySize = 256 }
+        $archive.PutNextEntry($entry)
+        [UInt64]$remaining = $length
+        while ($remaining -gt 0) {
+            $requested = [int][Math]::Min([UInt64]$buffer.Length,$remaining)
+            $read = $reader.BaseStream.Read($buffer,0,$requested)
+            if ($read -eq 0) { throw 'Incomplete ZIP file data.' }
+            $archive.Write($buffer,0,$read)
+            $remaining -= [UInt64]$read
+        }
+        $archive.CloseEntry()
+        if ($directory -eq 1) { $directories++; continue }
         $totalBytes += $length
         $files++
     }
@@ -122,14 +164,50 @@ try {
     $diagnostics = $errors.GetAwaiter().GetResult()
     if ($diagnostics) { Write-Host $diagnostics.TrimEnd() }
     if ($process.ExitCode -ne 0) { throw "ZIP source reader failed ($($process.ExitCode))." }
+    $archive.Finish()
     $archive.Dispose(); $archive = $null
     $file.Flush($true)
     $file.Dispose(); $file = $null
-    if ([IO.File]::Exists($destination)) { [IO.File]::Replace($staged,$destination,[NullString]::Value) }
-    else { [IO.File]::Move($staged,$destination) }
+    $sevenZip = Join-Path $PSScriptRoot 'third_party\7-Zip\7z.exe'
+    $sevenZipLibrary = Join-Path $PSScriptRoot 'third_party\7-Zip\7z.dll'
+    if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf) -or
+        !(Test-Path -LiteralPath $sevenZipLibrary -PathType Leaf)) {
+        throw 'The private 7z archiver is missing.'
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $sevenZip
+    $info.WorkingDirectory = $stagingRoot
+    $info.Arguments = (@('a',$outerStaged,'Protected contents.zip','-t7z','-mx=9','-mhe=on','-p','-y','-bd','-bb0') |
+        ForEach-Object { Quote-NativeArgument $_ }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $archiver = [Diagnostics.Process]::new()
+    $archiver.StartInfo = $info
+    if (!$archiver.Start()) { throw 'Could not start private 7z writer.' }
+    $archiveOutput = $archiver.StandardOutput.ReadToEndAsync()
+    $archiveErrors = $archiver.StandardError.ReadToEndAsync()
+    $archiver.StandardInput.WriteLine($archivePassword)
+    $archiver.StandardInput.Close()
+    $archiver.WaitForExit()
+    $sevenZipOutput = $archiveOutput.GetAwaiter().GetResult()
+    $sevenZipErrors = $archiveErrors.GetAwaiter().GetResult()
+    if ($archiver.ExitCode -ne 0) {
+        if ($sevenZipOutput) { Write-Host $sevenZipOutput.TrimEnd() }
+        if ($sevenZipErrors) { Write-Host $sevenZipErrors.TrimEnd() }
+        throw "Private 7z writer failed ($($archiver.ExitCode))."
+    }
+    if (![IO.File]::Exists($outerStaged) -or [IO.FileInfo]::new($outerStaged).Length -lt 32) {
+        throw 'Private 7z writer did not produce a complete archive.'
+    }
+    if ([IO.File]::Exists($destination)) { [IO.File]::Replace($outerStaged,$destination,[NullString]::Value) }
+    else { [IO.File]::Move($outerStaged,$destination) }
     $ownsStaged = $false
-    Write-Host "ZIP EXPORT PASS - $files file(s), $directories folder(s), $totalBytes bytes of verified file data."
-    Write-Host "Saved ZIP: $destination"
+    Write-Host "PRIVATE 7Z EXPORT PASS - $files file(s), $directories folder(s), $totalBytes bytes of verified file data."
+    Write-Host 'Protection: encrypted 7z header and encrypted inner ZIP; original names and contents require the vault password.'
+    Write-Host "Saved 7z: $destination"
 } catch {
     $failure = $_
     if ($process) {
@@ -138,12 +216,21 @@ try {
             try { $diagnostics = $errors.GetAwaiter().GetResult(); if ($diagnostics) { Write-Host $diagnostics.TrimEnd() } } catch {}
         }
     }
+    if ($archiver) {
+        try { if (!$archiver.HasExited) { $archiver.Kill() }; $archiver.WaitForExit() } catch {}
+    }
     Write-Error $failure -ErrorAction Continue
     exit 1
 } finally {
+    $vaultPassword = ''
+    $archivePassword = ''
     if ($reader) { $reader.Dispose() }
     if ($process) { $process.Dispose() }
+    if ($archiver) { $archiver.Dispose() }
     if ($archive) { try { $archive.Dispose() } catch {} }
     if ($file) { $file.Dispose() }
-    if ($ownsStaged) { [IO.File]::Delete($staged) }
+    if ($ownsStaged -and $outerStaged) { [IO.File]::Delete($outerStaged) }
+    if ($ownsStagingRoot -and $stagingRoot -and [IO.Directory]::Exists($stagingRoot)) {
+        [IO.Directory]::Delete($stagingRoot,$true)
+    }
 }

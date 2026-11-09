@@ -1,7 +1,7 @@
-# NothingThere v0.5.1 hardware acceptance checklist
+# NothingThere v0.7.3 hardware acceptance checklist
 
 Use this checklist to validate the complete workflow on a disposable SATA drive
-and compatible USB-to-SATA adapter. Run `NothingThereApp-v0.5.1.exe` as Administrator
+and compatible USB-to-SATA adapter. Run `NothingThereApp-v0.7.3.exe` as Administrator
 with its runtime files and HPA receipts together. Record actual results and device
 identities for each run. Software and mocked tests do not establish physical
 ATA, NTFS resizing, power-loss or USB-adapter behaviour.
@@ -148,16 +148,16 @@ Require source refusal, a cleared list and explicit reopen state. The ATA serial
 and reserved size must stay pinned, while the disk number can be corrected.
 
 Use **Open HPA files** to verify the existing tree before retrying. File mutations
-must not be replayed automatically. Repeat the source-refusal check for ZIP export.
+must not be replayed automatically. Repeat the source-refusal check for private 7z export.
 A verified reopen or Close must clear the stale-session state.
 
-## ZIP export
+## Private 7z export
 
 Import a tree containing nested and empty folders, empty/text/binary files, spaces
 and supported non-ASCII filenames. Replace a file and delete another, then select
-**Export all as ZIP** with no row selected.
+**Export private 7z** with no row selected.
 
-Require **ZIP EXPORT PASS**, the complete current hierarchy, correct filenames,
+Require **PRIVATE 7Z EXPORT PASS**, the complete current hierarchy, correct filenames,
 empty entries and source-matching hashes. Verify timestamps within ZIP's supported
 range and compression of repetitive text. NTFS must remain offline and the editing
 session open. Reopen storage and repeat the export/hash comparison.

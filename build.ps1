@@ -24,7 +24,7 @@ $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 Push-Location $PSScriptRoot
 try {
-    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.6.0.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib' -f $vcvars, $OutputDirectory
+    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.7.3.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib bcrypt.lib' -f $vcvars, $OutputDirectory
     & cmd.exe /d /c $build
     if ($LASTEXITCODE -ne 0) {
         throw "C++ build failed with exit code $LASTEXITCODE."
@@ -64,6 +64,10 @@ try {
         & cmd.exe /d /c $zeroBuild
         if ($LASTEXITCODE -ne 0) { throw 'Zero verification test build failed.' }
         Remove-Item -LiteralPath '.\test_zero_verify.obj' -ErrorAction SilentlyContinue
+        $cryptoBuild = 'call "{0}" >nul && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 tests\test_encrypted_store.cpp /Fe:"{1}\test_encrypted_store.exe"' -f $vcvars, $TestOutputDirectory
+        & cmd.exe /d /c $cryptoBuild
+        if ($LASTEXITCODE -ne 0) { throw 'Encrypted store test build failed.' }
+        Remove-Item -LiteralPath '.\test_encrypted_store.obj' -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath '.\ata_reader_test.obj' -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath '.\nothingthere_store.obj' -ErrorAction SilentlyContinue
@@ -72,8 +76,18 @@ try {
     if ($OutputDirectory.TrimEnd('\') -ne $PSScriptRoot.TrimEnd('\')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'disk_workflow.ps1') -Destination $OutputDirectory -Force
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'export_zip.ps1') -Destination $OutputDirectory -Force
+        $zipDependency = Join-Path $OutputDirectory 'third_party\SharpZipLib'
+        New-Item -ItemType Directory -Path $zipDependency -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\SharpZipLib\ICSharpCode.SharpZipLib.dll') -Destination $zipDependency -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\SharpZipLib\LICENSE.txt') -Destination $zipDependency -Force
+        $sevenZipDependency = Join-Path $OutputDirectory 'third_party\7-Zip'
+        New-Item -ItemType Directory -Path $sevenZipDependency -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\7z.exe') -Destination $sevenZipDependency -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\7z.dll') -Destination $sevenZipDependency -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\License.txt') -Destination $sevenZipDependency -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\readme.txt') -Destination $sevenZipDependency -Force
     }
-    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.6.0.exe"
+    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.7.3.exe"
 }
 finally {
     Pop-Location

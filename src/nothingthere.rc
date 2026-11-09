@@ -13,3 +13,18 @@ BEGIN
     PUSHBUTTON "Save to HPA", IDOK, 225, 211, 76, 16
     PUSHBUTTON "Close", IDCANCEL, 307, 211, 61, 16
 END
+
+IDD_VAULT_PASSWORD DIALOGEX 0, 0, 285, 126
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Encrypted HPA password"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Enter the vault password. Leave blank only for an existing legacy unencrypted vault.", -1, 10, 9, 265, 18
+    LTEXT "Password", -1, 10, 34, 72, 12
+    EDITTEXT IDC_VAULT_PASSWORD, 85, 31, 190, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Confirm", IDC_VAULT_PASSWORD_CONFIRM_LABEL, 10, 60, 72, 12
+    EDITTEXT IDC_VAULT_PASSWORD_CONFIRM, 85, 57, 190, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Encrypted: minimum 12 printable ASCII characters. Legacy unencrypted: leave blank.", -1, 10, 82, 265, 17
+    DEFPUSHBUTTON "Continue", IDOK, 153, 104, 58, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 217, 104, 58, 16
+END

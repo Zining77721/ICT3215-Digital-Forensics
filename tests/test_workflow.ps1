@@ -106,7 +106,7 @@ function Invoke-NthBackend {
         if ($script:zeroChanged) { throw 'Erased range changed; zero verification failed' }
     }
     if ($Store -and $Arguments -contains 'create') { $script:events.Add('create-direct') }
-    if ($Store -and $Arguments -contains 'verify') {
+    if ($Store -and ($Arguments -contains 'verify' -or $Arguments -contains 'verify-for-close')) {
         $script:events.Add('verify-direct')
         if ($script:failAt -eq 'verify') { throw 'simulated filesystem verification failure' }
     }

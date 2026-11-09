@@ -28,6 +28,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Direct-region tests failed.' }
     & (Join-Path $TestBinaryDirectory 'test_store_allocation.exe') $testDirectory
     if ($LASTEXITCODE -ne 0) { throw 'Reusable allocation tests failed.' }
+    & (Join-Path $TestBinaryDirectory 'test_encrypted_store.exe') $testDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'Encrypted store tests failed.' }
 } finally {
     Remove-Item -LiteralPath $testDirectory -Recurse -Force
 }

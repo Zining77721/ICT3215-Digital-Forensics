@@ -89,6 +89,7 @@ struct Task {
     std::string standardInput;
     std::string sessionTarget;
     std::wstring resumeCommand;
+    std::string resumeInput;
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
@@ -158,6 +159,41 @@ std::vector<HWND> g_actionButtons;
 std::vector<HWND> g_pages;
 GuidedState g_guided;
 std::vector<DiskChoice> g_diskChoices;
+std::vector<std::uint8_t> g_vaultPassword;
+bool g_legacyNoPassword{};
+
+void ClearVaultPassword() {
+    if (!g_vaultPassword.empty()) SecureZeroMemory(g_vaultPassword.data(), g_vaultPassword.size());
+    g_vaultPassword.clear();
+    g_vaultPassword.shrink_to_fit();
+    g_legacyNoPassword = false;
+}
+
+std::string Utf8Secret(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+            static_cast<int>(value.size()), result.data(), size, nullptr, nullptr)) return {};
+    return result;
+}
+
+std::string PasswordFramedInput(const std::string& payload = {}) {
+    if (g_vaultPassword.empty()) return {};
+    std::string input = "NTHPASS1 " + std::to_string(g_vaultPassword.size()) + "\n";
+    input.append(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size());
+    input += payload;
+    return input;
+}
+
+std::string PasswordLineInput() {
+    if (g_vaultPassword.empty()) return g_legacyNoPassword ? std::string("\n") : std::string{};
+    std::string input(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size());
+    input.push_back('\n');
+    return input;
+}
 
 std::wstring GetText(HWND control) {
     const int length = GetWindowTextLengthW(control);
@@ -508,7 +544,7 @@ bool HasOutputLine(const std::string& output, const std::string& line) {
 
 bool CanResumeFileOperation(const Task& task, const TaskResult& failed) {
     // Only the physical source guard emits these markers, before file I/O.
-    const bool zip = task.display == L"Export all HPA files as ZIP";
+    const bool zip = task.display == L"Export all HPA files as private 7z";
     return task.directSource && !task.resumeCommand.empty() &&
            (zip ? failed.exitCode == 1 : failed.exitCode == 2) &&
            HasOutputLine(failed.output, "NTH_SESSION_NEEDS_OPEN") &&
@@ -523,6 +559,7 @@ void RunWithSessionRecovery(const Task& task, TaskResult& result, RunProcess run
         if (task.window) PostMessageW(task.window, kResumeSession, 0, 0);
         Task reopen;
         reopen.command = task.resumeCommand;
+        reopen.standardInput = task.resumeInput;
         TaskResult verified;
         run(reopen, verified);
         result.recoveryLog = result.output + "\r\nReopening the idle HPA session.\r\n" + verified.output;
@@ -577,6 +614,7 @@ void RunAsync(HWND window, const std::wstring& command,
     if (directSource && g_direct && !g_sessionTarget.empty()) {
         task->sessionTarget = NarrowAscii(g_sessionTarget);
         task->resumeCommand = WorkflowCommand(L"Open", g_directDisk, g_directSize, g_directSerial, g_sessionTarget);
+        task->resumeInput = PasswordLineInput();
     }
     task->selectionAfterChange = selectionAfterChange;
     task->renamedFrom = renamedFrom;
@@ -964,6 +1002,91 @@ bool Confirm(HWND window, const wchar_t* title, const std::wstring& message) {
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
+struct PasswordDialogState {
+    bool creating{};
+    std::vector<std::uint8_t> password;
+    bool legacyNoPassword{};
+};
+
+INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<PasswordDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<PasswordDialogState*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SendDlgItemMessageW(dialog, IDC_VAULT_PASSWORD, EM_SETLIMITTEXT, 128, 0);
+        SendDlgItemMessageW(dialog, IDC_VAULT_PASSWORD_CONFIRM, EM_SETLIMITTEXT, 128, 0);
+        if (!state->creating) {
+            ShowWindow(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM_LABEL), SW_HIDE);
+            ShowWindow(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM), SW_HIDE);
+            SetWindowTextW(dialog, L"Unlock HPA vault");
+        } else {
+            SetWindowTextW(dialog, L"Create encrypted HPA password");
+        }
+        SetFocus(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
+        return FALSE;
+    }
+    if (!state) return FALSE;
+    if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+        auto password = GetText(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
+        auto confirmation = GetText(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM));
+        if (!state->creating && password.empty()) {
+            state->legacyNoPassword = true;
+            SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
+        if (password.size() < 12) {
+            MessageBoxW(dialog, L"Use a password of at least 12 characters.",
+                L"Password too short", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        if (std::any_of(password.begin(), password.end(), [](wchar_t character) {
+                return character < L' ' || character > L'~';
+            })) {
+            MessageBoxW(dialog, L"Use printable English/ASCII characters only in this version.",
+                L"Unsupported password character", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        if (state->creating && password != confirmation) {
+            MessageBoxW(dialog, L"The passwords do not match.",
+                L"Password mismatch", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        auto utf8 = Utf8Secret(password);
+        SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+        SecureZeroMemory(confirmation.data(), confirmation.size() * sizeof(wchar_t));
+        if (utf8.size() < 12 || utf8.size() > 1024) {
+            if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
+            MessageBoxW(dialog, L"The password could not be encoded securely.",
+                L"Invalid password", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        state->password.assign(utf8.begin(), utf8.end());
+        SecureZeroMemory(utf8.data(), utf8.size());
+        SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
+        SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM), L"");
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
+        SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
+        SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM), L"");
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool PromptVaultPassword(HWND window, bool creating) {
+    PasswordDialogState state{creating};
+    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_VAULT_PASSWORD), window,
+            PasswordDialogProcedure, reinterpret_cast<LPARAM>(&state)) != IDOK) return false;
+    ClearVaultPassword();
+    g_vaultPassword = std::move(state.password);
+    g_legacyNoPassword = state.legacyNoPassword;
+    return !g_vaultPassword.empty() || g_legacyNoPassword;
+}
+
 void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
                  const std::wstring& display, const std::string& input = {}) {
     const auto executable = ToolPath(L"nothingthere.exe");
@@ -977,7 +1100,13 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
                     L"No HPA files open", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    std::vector<std::wstring> actual{L"--disk", g_directDisk, L"--size-mib", g_directSize,
+    if (g_vaultPassword.empty() && !g_legacyNoPassword) {
+        MessageBoxW(window, L"The HPA session is locked. Open HPA files and enter its password, or leave it blank only for a legacy unencrypted vault.",
+                    L"Password required", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<std::wstring> actual{g_legacyNoPassword ? L"--legacy-no-password" : L"--password-stdin",
+                                    L"--disk", g_directDisk, L"--size-mib", g_directSize,
                                     L"--serial", g_directSerial};
     actual.insert(actual.end(), arguments.begin(), arguments.end());
     const auto& operation = arguments.front();
@@ -985,7 +1114,7 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
         operation == L"rename" || operation == L"delete" || operation == L"save-text";
     const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
-             display, input, parseVaultList, changesContents, true,
+             display, g_legacyNoPassword ? input : PasswordFramedInput(input), parseVaultList, changesContents, true,
              editorOperation ? arguments.at(1) :
                  (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
              false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
@@ -1560,11 +1689,14 @@ bool EnableVaultFileDrops(HWND list) {
     // Explorer is normally unelevated, while this app requires Administrator.
     // Allow only Shell drop messages on this list, never process-wide messages.
     constexpr UINT kCopyGlobalData = 0x0049; // Shell's global-memory drop transport.
+    bool filtersAllowed = true;
     for (UINT message : {static_cast<UINT>(WM_DROPFILES), static_cast<UINT>(WM_COPYDATA), kCopyGlobalData}) {
-        if (!ChangeWindowMessageFilterEx(list, message, MSGFLT_ALLOW, nullptr)) return false;
+        if (!ChangeWindowMessageFilterEx(list, message, MSGFLT_ALLOW, nullptr)) filtersAllowed = false;
     }
+    // Registration is still useful for same-integrity Explorer/test processes
+    // when a host policy refuses one of the elevated message-filter changes.
     DragAcceptFiles(list, TRUE);
-    return true;
+    return filtersAllowed;
 }
 
 std::wstring OfflineCommand(const std::wstring& disk) {
@@ -1585,6 +1717,8 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
         args.push_back(size);
     }
     if (action != L"Plan") args.push_back(L"-Confirmed");
+    if (action == L"Create" || action == L"Open" || action == L"Close")
+        args.push_back(L"-PasswordStdin");
     if (action == L"Close" || action == L"Destroy") args.push_back(L"-WaitForReconnect");
     if (!resumeTarget.empty()) { args.push_back(L"-ResumeTarget"); args.push_back(resumeTarget); }
     return BuildCommand(L"powershell.exe", args);
@@ -1592,7 +1726,9 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
 
 void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& disk,
                  const std::wstring& size, const std::wstring& serial) {
-    RunAsync(window, WorkflowCommand(action, disk, size, serial), L"Disk workflow: " + action);
+    const bool needsPassword = action == L"Create" || action == L"Open" || action == L"Close";
+    RunAsync(window, WorkflowCommand(action, disk, size, serial), L"Disk workflow: " + action,
+             needsPassword ? PasswordLineInput() : std::string{});
 }
 
 void ResetGuided() {
@@ -1616,6 +1752,7 @@ void ContinueGuided(HWND window) {
         g_sessionStale = false;
         SetDirectMode(false);
         ClearVaultUi();
+        ClearVaultPassword();
         ResetGuided();
         SetText(g_status, L"HPA storage erased; native capacity restored and existing NTFS extended");
         SetText(g_locationLabel, L"No active HPA storage — erasure verified");
@@ -1627,6 +1764,7 @@ void ContinueGuided(HWND window) {
         g_reconnectPending = false;
         SetDirectMode(false);
         ClearVaultUi();
+        ClearVaultPassword();
         ResetGuided();
         SetText(g_status, L"Persistent HPA configured - ATA and Windows capacity verified; NTFS online");
         SetText(g_locationLabel, L"HPA CONCEALED - ATA and Windows report the verified reduced capacity.");
@@ -1770,6 +1908,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Conceal HPA",
                 L"Configure persistent concealment, preserving the saved boundary during later edit sessions. If needed, the app will cycle only this adapter's USB port and re-identify the disk. NTFS comes online only after Windows capacity verifies. Continue?")) {
+                if (g_vaultPassword.empty() && !g_legacyNoPassword && !PromptVaultPassword(window, false)) break;
                 g_directDisk = disk; g_directSerial = serial; g_directSize = size;
                 g_guided = {GuidedFlow::SaveAndHide, 1, disk, serial, size};
                 RunWorkflow(window, L"Close", disk, size, serial);
@@ -1787,6 +1926,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Prepare HPA storage",
                 L"NothingThere will check NTFS shrinkability, shrink the supported partition if needed, take the disk offline, and create a filesystem directly in its final sectors. Existing HPA storage must be erased first. Continue?")) {
+                if (!PromptVaultPassword(window, true)) break;
                 g_guided = {GuidedFlow::CreateDirect, 1, disk, serial, size};
                 RunWorkflow(window, L"Create", disk, size, serial);
             }
@@ -1823,14 +1963,15 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             }
             break;
         case ID_EXPORT_ZIP: {
-            const auto selected = ChooseFile(window, true, L"Export all HPA files as ZIP",
-                L"ZIP archives (*.zip)\0*.zip\0", L"zip");
+            const auto selected = ChooseFile(window, true, L"Export all HPA files as private encrypted 7z",
+                L"7z archives (*.7z)\0*.7z\0", L"7z");
             if (selected) {
                 const std::vector<std::wstring> arguments{L"-NoProfile", L"-NonInteractive",
                     L"-ExecutionPolicy", L"RemoteSigned", L"-File", ToolPath(L"export_zip.ps1"),
                     L"-DiskNumber", g_directDisk, L"-SizeMiB", g_directSize, L"-AtaSerial", g_directSerial,
-                    L"-OutputPath", *selected};
-                RunAsync(window, BuildCommand(L"powershell.exe", arguments), L"Export all HPA files as ZIP", {}, false, false, true);
+                    L"-OutputPath", *selected, L"-PasswordStdin"};
+                RunAsync(window, BuildCommand(L"powershell.exe", arguments), L"Export all HPA files as private 7z",
+                    PasswordLineInput(), false, false, true);
             }
             break;
         }
@@ -1855,11 +1996,13 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Confirm(window, L"Open HPA files",
                 L"The drive will go offline and native ATA capacity will be exposed temporarily. Saved persistent concealment is preserved. Edits use bounded ATA sector commands directly. Continue?")) {
+                if (!PromptVaultPassword(window, false)) break;
                 g_guided = {GuidedFlow::OpenHidden, 1, disk, serial, L""};
                 RunWorkflow(window, L"Open", disk, L"", serial);
             }
             break;
         case ID_SAVE_AND_HIDE:
+            if (g_vaultPassword.empty() && !g_legacyNoPassword && !PromptVaultPassword(window, false)) break;
             if (g_reconnectPending || g_sessionStale) {
                 if (!RequireDiskNumber(window, disk)) break;
                 // A reconnect can change the number. The serial and size stay
@@ -1874,12 +2017,13 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"1. Detect disks, select a drive, run Test ATA and choose a size.\n"
                 L"2. Plan / shrink check reports whether NTFS can provide the required space.\n"
                 L"3. Prepare HPA storage shrinks NTFS if needed and opens direct editing.\n"
+                L"   Choose a new password of at least 12 printable English/ASCII characters. It cannot be recovered or reset.\n"
                 L"4. Import and manage files under HPA Storage. Changes are saved immediately and the list updates automatically.\n"
                 L"   Drop files onto a folder row to import inside it, or empty list space to import at the root. The whole batch must fit. Existing files require replacement confirmation.\n"
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
-                L"6. Open HPA files returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
+                L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.6.0", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.7.3", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2083,8 +2227,8 @@ void CreateTaskInterface(HWND window) {
     AddButton(vault, L"Delete", 916, firstActionRow + actionRowStep, 211, ID_DELETE, true, actionButtonHeight);
     AddButton(vault, L"View / edit selected .txt", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
     AddButton(vault, L"Export copy", 695, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT, false, actionButtonHeight);
-    HWND exportZip = AddButton(vault, L"Export all as ZIP", 916, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT_ZIP, false, actionButtonHeight);
-    AddTip(exportZip, L"Exports all current files and folders, including empty folders, to one compressed ZIP archive.");
+    HWND exportZip = AddButton(vault, L"Export private 7z", 916, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT_ZIP, false, actionButtonHeight);
+    AddTip(exportZip, L"Exports an AES-256 protected 7z whose file list and contents both require the vault password.");
 
     // Disk Tools contains capacity planning and recovery controls.
     HWND advanced = g_pages[1];
@@ -2362,6 +2506,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             return 0;
         case WM_DESTROY:
             CancelInlineRename();
+            ClearVaultPassword();
             if (g_font) DeleteObject(g_font);
             if (g_titleFont) DeleteObject(g_titleFont);
             if (g_buttonFont) DeleteObject(g_buttonFont);
@@ -2412,7 +2557,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.6.0",
+        L"NothingThere v0.7.3",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
