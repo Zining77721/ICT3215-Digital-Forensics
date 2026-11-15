@@ -870,6 +870,130 @@ void TestTextEditor(HWND parent) {
     g_textEditor = nullptr;
 }
 
+void TestWindowLayout(HWND parent) {
+    const auto bounds = [](HWND control) {
+        RECT rect{};
+        GetWindowRect(control, &rect);
+        MapWindowPoints(nullptr, GetParent(control), reinterpret_cast<POINT*>(&rect), 2);
+        return rect;
+    };
+    RECT original{};
+    GetWindowRect(parent, &original);
+    const auto resize = [&](int width, int height) {
+        RECT outer{0, 0, width, height};
+        AdjustWindowRectEx(&outer, static_cast<DWORD>(GetWindowLongPtrW(parent, GWL_STYLE)), FALSE, 0);
+        SetWindowPos(parent, nullptr, 0, 0, outer.right - outer.left, outer.bottom - outer.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    for (const auto size : {POINT{kMinimumClientWidth, kMinimumClientHeight},
+                            POINT{1600, 1000}, POINT{1920, 1080}}) {
+        resize(size.x, size.y);
+        const auto list = bounds(g_vaultList);
+        const auto import = bounds(GetDlgItem(g_pages[0], ID_IMPORT));
+        const auto edit = bounds(GetDlgItem(g_pages[0], ID_PREVIEW_TEXT));
+        const auto output = bounds(g_output);
+        Check(list.right < edit.left && list.top == import.top && list.bottom >= edit.bottom,
+            "resized file controls overlap or extend below the list");
+        Check(import.bottom - import.top >= 36 && output.bottom - output.top >= 21,
+            "compact layout makes actions or console too small");
+        for (HWND container : {parent, g_pages[0], g_pages[1]}) {
+            RECT client{};
+            GetClientRect(container, &client);
+            for (HWND child = GetWindow(container, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                const auto rect = bounds(child);
+                Check(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom,
+                    "resizing clipped a control outside its parent");
+            }
+        }
+    }
+    MINMAXINFO limits{};
+    SendMessageW(parent, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+    Check(limits.ptMinTrackSize.x >= kMinimumClientWidth && limits.ptMinTrackSize.y >= kMinimumClientHeight,
+        "window minimum size is missing");
+
+    // Exercise the real message dispatcher with keyboard focus in a child.
+    resize(kMinimumClientWidth, kMinimumClientHeight);
+    const auto style = GetWindowLongPtrW(parent, GWL_STYLE);
+    WINDOWPLACEMENT before{sizeof(before)};
+    GetWindowPlacement(parent, &before);
+    MSG key{};
+    key.hwnd = g_output;
+    key.message = WM_KEYDOWN;
+    key.wParam = VK_F11;
+    DispatchGuiMessage(key);
+    Check(g_fullscreen && !(GetWindowLongPtrW(parent, GWL_STYLE) & WS_OVERLAPPEDWINDOW),
+        "F11 from a focused child did not enter fullscreen");
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST), &monitor);
+    RECT fullscreen{};
+    GetWindowRect(parent, &fullscreen);
+    Check(EqualRect(&fullscreen, &monitor.rcMonitor), "fullscreen did not cover the monitor");
+    key.lParam = 1LL << 30;
+    DispatchGuiMessage(key);
+    Check(g_fullscreen, "holding F11 repeatedly toggled fullscreen");
+    key.lParam = 0;
+    key.wParam = VK_ESCAPE;
+    DispatchGuiMessage(key);
+    WINDOWPLACEMENT after{sizeof(after)};
+    GetWindowPlacement(parent, &after);
+    Check(!g_fullscreen && (GetWindowLongPtrW(parent, GWL_STYLE) & ~WS_VISIBLE) == (style & ~WS_VISIBLE) &&
+        EqualRect(&before.rcNormalPosition, &after.rcNormalPosition),
+        "Escape did not restore the window's style and placement");
+    ShowWindow(parent, SW_MAXIMIZE);
+    ToggleFullscreen(parent);
+    ToggleFullscreen(parent);
+    Check(IsZoomed(parent), "leaving fullscreen lost the maximized state");
+    ShowWindow(parent, SW_RESTORE);
+    ShowWindow(parent, SW_HIDE);
+    SetWindowPos(parent, nullptr, original.left, original.top, original.right - original.left,
+        original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void CheckVaultButtons(bool prepare, bool open, bool close, bool files) {
+    const auto enabled = [](int id) { return IsWindowEnabled(GetDlgItem(g_pages[0], id)) != FALSE; };
+    Check(enabled(ID_NEW_VAULT) == prepare, "Prepare button does not match session state");
+    Check(enabled(ID_OPEN_HIDDEN) == open, "Open button does not match session state");
+    Check(enabled(ID_SAVE_AND_HIDE) == close, "Close button does not match session state");
+    for (int id : {ID_VERIFY_VAULT, ID_PREVIEW_TEXT, ID_MKDIR, ID_IMPORT,
+                   ID_EXPORT, ID_EXPORT_ZIP, ID_RENAME, ID_DELETE})
+        Check(enabled(id) == files, "file action button does not match session state");
+}
+
+int closeNoticeCount{};
+std::wstring closeNotice;
+int WINAPI CaptureCloseNotice(HWND, LPCWSTR text, LPCWSTR, UINT flags) {
+    ++closeNoticeCount;
+    closeNotice = text;
+    Check((flags & MB_TYPEMASK) == MB_OK, "close warning offers an exit bypass");
+    return IDOK;
+}
+
+void TestExitGuard(HWND parent) {
+    struct State { bool busy, direct, pending, stale, reconnect; };
+    for (const auto state : {State{true, false, false, false, false},
+                            State{true, true, false, false, false},
+                            State{false, true, false, false, false},
+                            State{false, false, true, false, false},
+                            State{false, false, false, true, false},
+                            State{false, false, true, false, true}}) {
+        g_busy = state.busy;
+        g_direct = state.direct;
+        g_closePending = state.pending;
+        g_sessionStale = state.stale;
+        g_reconnectPending = state.reconnect;
+        closeNoticeCount = 0;
+        for (int attempt = 0; attempt < 2; ++attempt) RequestAppClose(parent, CaptureCloseNotice);
+        Check(IsWindow(parent) && IsWindow(g_vaultList) && closeNoticeCount == 2,
+            "acknowledging the close warning allowed an unsafe exit");
+        Check(closeNotice.find(state.busy ? L"Wait for the current operation" : L"Close & conceal HPA") != std::wstring::npos,
+            "close warning does not explain the next step");
+        Check(g_busy == state.busy && g_direct == state.direct && g_closePending == state.pending &&
+            g_sessionStale == state.stale && g_reconnectPending == state.reconnect,
+            "blocked close changed the disk session state");
+    }
+    g_busy = g_direct = g_closePending = g_sessionStale = g_reconnectPending = false;
+}
+
 int main() {
     g_instance = GetModuleHandleW(nullptr);
     INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
@@ -879,10 +1003,13 @@ int main() {
     windowClass.hInstance = g_instance;
     windowClass.lpszClassName = L"NothingThereVaultSessionTest";
     RegisterClassW(&windowClass);
-    HWND parent = CreateWindowExW(0, windowClass.lpszClassName, L"Vault session test", 0,
+    HWND parent = CreateWindowExW(0, windowClass.lpszClassName, L"Vault session test", WS_OVERLAPPEDWINDOW,
         0, 0, 1235, 985, nullptr, nullptr, g_instance, nullptr);
     try {
         Check(parent != nullptr, "hidden test window creation failed");
+        CheckVaultButtons(true, true, false, false);
+        TestExitGuard(parent);
+        TestWindowLayout(parent);
         TestIdleSessionRecovery();
         TestTextEditor(parent);
         TestDiskDropdown(parent);
@@ -895,25 +1022,30 @@ int main() {
             g_guided = {GuidedFlow::OpenHidden, 1, L"1", L"ATA-FIXTURE", L""};
             SetText(g_size, initial);
             SetBusy(true, L"Opening");
+            CheckVaultButtons(false, false, false, false);
             Check(!IsWindowEnabled(g_size), "size editable during detection");
             Check(CaptureOpenVaultSize(opened, L"VERIFY PASS\r\nNTH_VAULT_SIZE_MIB 150\r\n"),
                 "verified size was not captured");
             Check(GetText(g_size) == L"150" && g_guided.size == L"150", "detected size did not replace the creation value");
             SetDirectMode(true);
             SetBusy(false, L"Opened");
+            CheckVaultButtons(false, false, true, true);
             Check(g_directSize == L"150", "file operations are not pinned to detected bounds");
             Check(!IsWindowEnabled(g_size), "size unlocked after opening");
             SetBusy(true, L"Editing");
             SetBusy(false, L"Edited");
+            CheckVaultButtons(false, false, true, true);
             Check(!IsWindowEnabled(g_size), "file operation completion unlocked size");
 
             // A failed concealment must retain the size lock for a retry.
             g_closePending = true;
             SetDirectMode(false);
             SetBusy(false, L"Close incomplete");
+            CheckVaultButtons(false, true, true, false);
             Check(!IsWindowEnabled(g_size), "failed Close unlocked size");
             g_guided = {GuidedFlow::SaveAndHide, 1, L"1", L"ATA-FIXTURE", L"150"};
             ContinueGuided(parent); // Successful Close finalization; no backend.
+            CheckVaultButtons(true, true, false, false);
             Check(IsWindowEnabled(g_size) && !g_direct && !g_closePending, "successful Close did not unlock size");
             SetText(g_size, L"256");
             Check(GetText(g_size) == L"256", "creation size is not editable after closing");
@@ -1002,9 +1134,11 @@ int main() {
         Check(SelectedVaultPath().empty() && g_selectionAfterRefresh.empty() &&
             ListView_GetItemCount(g_vaultList) == 0, "stale file UI was retained");
         Check(IsWindowEnabled(g_disk) && !IsWindowEnabled(g_size), "stale session did not allow number correction while pinning size");
+        CheckVaultButtons(false, true, true, false);
         Check(g_directSerial == L"ATA-FIXTURE" && g_directSize == L"150", "stale session lost pinned target identity");
         SetBusy(true, L"Reopening");
         SetBusy(false, L"Retry");
+        CheckVaultButtons(false, true, true, false);
         Check(!IsWindowEnabled(g_size), "busy completion unlocked a stale session size");
         g_guided = {GuidedFlow::OpenHidden, 1, L"6", L"ATA-FIXTURE", L""};
         Check(CaptureOpenVaultSize(opened, L"NTH_VAULT_SIZE_MIB 150\n"), "reopen lost size detection");
@@ -1019,7 +1153,8 @@ int main() {
         ContinueGuided(parent);
         Check(!g_sessionStale && IsWindowEnabled(g_size), "verified concealment did not clear stale lock");
 
-        DestroyWindow(parent);
+        SendMessageW(parent, WM_CLOSE, 0, 0);
+        Check(!IsWindow(parent), "verified concealment did not permit normal app closure");
         std::cout << "ALL GUI VAULT SESSION TESTS PASSED - disk dropdown, detection, locking, stale source/reopen, Close retry, output isolation, selection-based creation/import and actions, file drops, inline rename, internal moves and expandable folder hierarchy\n";
         return 0;
     } catch (const std::exception& error) {

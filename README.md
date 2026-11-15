@@ -1,4 +1,4 @@
-# NothingThere v0.7.3
+# NothingThere v0.7.4
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,13 +12,13 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.7.3.exe
+.\NothingThereApp-v0.7.4.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.7.3.exe`: graphical interface.
+- `NothingThereApp-v0.7.4.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
@@ -176,7 +176,7 @@ Dropping into the current parent leaves the item in place.
 
 ## Encryption and password behaviour
 
-New physical HPA vaults created by v0.7.3 use NTHFS3. Every file is encrypted
+New physical HPA vaults created by v0.7.4 use NTHFS3. Every file is encrypted
 independently with AES-256-GCM. A 256-bit key is derived from the password and a
 random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
 file has a random 96-bit nonce and a 128-bit authentication tag. Files are
@@ -207,7 +207,7 @@ payload. This conclusion assumes a strong password, correct implementation and n
 plaintext copy elsewhere; password guessing, live-memory capture or an implementation
 flaw remain distinct attack paths.
 
-Existing NTHFS1 v1/v2 vaults are unencrypted. v0.7.3 refuses to treat one as an
+Existing NTHFS1 v1/v2 vaults are unencrypted. v0.7.4 refuses to treat one as an
 encrypted vault; export any required data, erase/reclaim that old vault, and
 create a new password-protected vault. Merely opening an old vault does not
 encrypt it. **Close & conceal HPA** can verify and conceal an already-open legacy

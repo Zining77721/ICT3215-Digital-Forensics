@@ -1304,7 +1304,7 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere encrypted filesystem v0.7.3\n\n"
+    std::cout << "NothingThere encrypted filesystem v0.7.4\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"

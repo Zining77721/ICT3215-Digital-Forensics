@@ -141,6 +141,13 @@ HWND g_textEditor{};
 constexpr wchar_t kOpenText[] = L"Open HPA text editor";
 constexpr wchar_t kSaveText[] = L"Save HPA text file";
 HWND g_locationLabel{};
+HWND g_mainWindow{};
+HWND g_settingsGroup{}, g_consoleGroup{}, g_capacityGroup{}, g_recoveryGroup{};
+constexpr int kMinimumClientWidth = 1216;
+constexpr int kMinimumClientHeight = 680;
+bool g_fullscreen{};
+WINDOWPLACEMENT g_windowedPlacement{sizeof(WINDOWPLACEMENT)};
+LONG_PTR g_windowedStyle{};
 bool g_busy{};
 bool g_direct{};
 bool g_closePending{};
@@ -322,6 +329,40 @@ void ClearVaultUi() {
     g_expandedVaultFolders.clear();
 }
 
+bool IsActionAvailable(int id) {
+    if (g_busy) return false;
+    switch (id) {
+        case ID_NEW_VAULT:
+        case ID_PLAN:
+        case ID_CREATE_HPA:
+        case ID_ONLINE:
+            return !g_direct && !g_closePending && !g_sessionStale;
+        case ID_OPEN_HIDDEN:
+            return !g_direct;
+        case ID_SAVE_AND_HIDE:
+            // A failed close or lost session still needs a recovery path.
+            return g_direct || g_closePending || g_sessionStale;
+        case ID_VERIFY_VAULT:
+        case ID_PREVIEW_TEXT:
+        case ID_MKDIR:
+        case ID_IMPORT:
+        case ID_EXPORT:
+        case ID_EXPORT_ZIP:
+        case ID_RENAME:
+        case ID_DELETE:
+            return g_direct && !g_closePending && !g_sessionStale;
+        default:
+            return true;
+    }
+}
+
+void RefreshControlAvailability() {
+    for (HWND button : g_actionButtons)
+        EnableWindow(button, IsActionAvailable(GetDlgCtrlID(button)));
+    EnableWindow(g_disk, !g_busy && !g_direct && (!g_closePending || g_reconnectPending || g_sessionStale));
+    EnableWindow(g_size, !g_busy && !g_direct && !g_closePending && !g_sessionStale);
+}
+
 void SetDirectMode(bool active) {
     g_direct = active;
     if (active) {
@@ -339,8 +380,7 @@ void SetDirectMode(bool active) {
         CancelInlineRename();
         SetText(g_sessionLabel, L"No HPA files open");
     }
-    EnableWindow(g_disk, !active && !g_busy && (!g_closePending || g_reconnectPending || g_sessionStale));
-    EnableWindow(g_size, !active && !g_busy && !g_closePending && !g_sessionStale);
+    RefreshControlAvailability();
 }
 
 bool StartsNewConsoleRound(int id) {
@@ -462,9 +502,7 @@ void SetBusy(bool busy, const wchar_t* status) {
     g_busy = busy;
     if (busy) CancelVaultMove();
     if (busy && !g_inlineRenamePath.empty()) CancelInlineRename();
-    for (HWND button : g_actionButtons) EnableWindow(button, !busy);
-    EnableWindow(g_disk, !busy && !g_direct && (!g_closePending || g_reconnectPending || g_sessionStale));
-    EnableWindow(g_size, !busy && !g_direct && !g_closePending && !g_sessionStale);
+    RefreshControlAvailability();
     SetText(g_status, status);
 }
 
@@ -1673,7 +1711,36 @@ void HandleVaultFileDrop(HWND window, HDROP drop) {
                        available ? L"delivery cursor" : L"payload fallback");
 }
 
+void ToggleFullscreen(HWND window) {
+    if (!g_fullscreen) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetWindowPlacement(window, &g_windowedPlacement) ||
+            !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        g_windowedStyle = GetWindowLongPtrW(window, GWL_STYLE);
+        g_fullscreen = true;
+        SetWindowLongPtrW(window, GWL_STYLE, g_windowedStyle & ~WS_OVERLAPPEDWINDOW);
+        SetWindowPos(window, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
+            monitor.rcMonitor.right - monitor.rcMonitor.left,
+            monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_FRAMECHANGED);
+    } else {
+        g_fullscreen = false;
+        SetWindowLongPtrW(window, GWL_STYLE, g_windowedStyle);
+        SetWindowPlacement(window, &g_windowedPlacement);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
 void DispatchGuiMessage(const MSG& message, StoreCommandRunner runStore = RunStore) {
+    // Handle keys from focused child controls, but leave modal editor/password
+    // dialogs and Escape during an inline rename or drag to their own handlers.
+    if (message.message == WM_KEYDOWN && g_mainWindow && IsWindowEnabled(g_mainWindow) &&
+        GetAncestor(message.hwnd, GA_ROOT) == g_mainWindow &&
+        (message.wParam == VK_F11 || (message.wParam == VK_ESCAPE && g_fullscreen &&
+            !ListView_GetEditControl(g_vaultList) && g_vaultMoveSource.empty()))) {
+        if (!(message.lParam & (1LL << 30))) ToggleFullscreen(g_mainWindow);
+        return;
+    }
     if (message.message == WM_DROPFILES && message.hwnd == g_vaultList) {
         // MSG.pt is the screen position when Windows posted this event, so later
         // mouse motion does not retarget a queued drop to another folder.
@@ -2023,7 +2090,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.7.3", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.7.4", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2098,6 +2165,57 @@ LRESULT CALLBACK FlatDiskSelectorProcedure(HWND control, UINT message, WPARAM wP
     return result;
 }
 
+void LayoutTaskInterface(HWND window) {
+    if (g_pages.size() != 2 || !g_output) return;
+    RECT client{};
+    GetClientRect(window, &client);
+    const int width = client.right;
+    const int dx = width - kMinimumClientWidth;
+    const int dy = client.bottom - 947;
+    // Share extra height between files and console. At smaller sizes keep four
+    // action rows usable (at least 36 pixels each) and leave room for the log.
+    const int tabDelta = std::max(-64, dy / 2);
+    const auto place = [](HWND control, int x, int y, int w, int h) {
+        SetWindowPos(control, nullptr, x, y, std::max(1, w), std::max(1, h),
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    place(GetDlgItem(window, ID_HEADER), 0, 0, width, 68);
+    place(GetDlgItem(window, ID_HELP), width - 166, 18, 140, 32);
+    place(g_settingsGroup, 18, 78, width - 36, 110);
+    place(g_sessionLabel, 36, 151, width - 91, 22);
+    place(g_tabs, 18, 198, width - 36, 374 + tabDelta);
+    for (HWND page : g_pages) place(page, 10, 42, width - 58, 330 + tabDelta);
+
+    HWND vault = g_pages[0];
+    constexpr int topIds[]{ID_NEW_VAULT, ID_OPEN_HIDDEN, ID_SAVE_AND_HIDE, ID_VERIFY_VAULT};
+    constexpr int topX[]{25, 370, 610, 910};
+    constexpr int topWidth[]{330, 225, 285, 217};
+    for (int i = 0; i < 4; ++i) {
+        const int leftExtra = dx * i / 4;
+        place(GetDlgItem(vault, topIds[i]), topX[i] + leftExtra, 20,
+            topWidth[i] + dx * (i + 1) / 4 - leftExtra, 48);
+    }
+    place(g_vaultList, 25, 82, 650 + dx, 238 + tabDelta);
+    const int buttonHeight = 52 + std::min(0, tabDelta) / 4;
+    const int rowStep = buttonHeight + 10;
+    place(GetDlgItem(vault, ID_MKDIR), 695 + dx, 82, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_IMPORT), 916 + dx, 82, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_RENAME), 695 + dx, 82 + rowStep, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_DELETE), 916 + dx, 82 + rowStep, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_PREVIEW_TEXT), 695 + dx, 82 + 2 * rowStep, 432, buttonHeight);
+    place(GetDlgItem(vault, ID_EXPORT), 695 + dx, 82 + 3 * rowStep, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_EXPORT_ZIP), 916 + dx, 82 + 3 * rowStep, 211, buttonHeight);
+    place(g_capacityGroup, 25, 15, 1103 + dx, 68);
+    place(g_recoveryGroup, 25, 100, 1103 + dx, 70);
+
+    place(g_locationLabel, 24, 575 + tabDelta, width - 51, 22);
+    place(g_consoleGroup, 18, 600 + tabDelta, width - 36, 298 + dy - tabDelta);
+    place(GetDlgItem(window, ID_CLEAR_LOG), width - 146, 620 + tabDelta, 105, 32);
+    place(g_output, 36, 654 + tabDelta, width - 76, 224 + dy - tabDelta);
+    place(g_status, 22, 910 + dy, width - 56, 25);
+    InvalidateRect(window, nullptr, TRUE);
+}
+
 void CreateTaskInterface(HWND window) {
     g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -2121,7 +2239,7 @@ void CreateTaskInterface(HWND window) {
     SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
     HWND help = AddButton(window, L"How it works", 1050, 18, 140, ID_HELP);
 
-    AddControl(window, L"BUTTON", L"Disk && HPA Settings", BS_GROUPBOX,
+    g_settingsGroup = AddControl(window, L"BUTTON", L"Disk && HPA Settings", BS_GROUPBOX,
                18, 78, 1180, 110);
     AddControl(window, L"STATIC", L"Disk", SS_LEFT, 36, 108, 50, 20);
     g_disk = AddControl(window, WC_COMBOBOXW, L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
@@ -2161,7 +2279,7 @@ void CreateTaskInterface(HWND window) {
     AddTip(detect, L"Populates the disk dropdown. Select the drive by its model, capacity and connection type.");
     AddTip(g_disk, L"Choose a detected disk. Expand the dropdown to see its model, capacity, bus and reported serial.");
     AddTip(test, L"Sends read-only ATA IDENTIFY and native-capacity queries. A PASS fills the ATA serial field.");
-    AddTip(help, L"Explains where concealed bytes live, how to open them, and what File Explorer can see.");
+    AddTip(help, L"Explains where concealed bytes live, how to open them, and what File Explorer can see. Resize the window or maximize it; F11 toggles fullscreen and Escape leaves fullscreen.");
 
     g_tabs = AddControl(window, WC_TABCONTROLW, L"",
         WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH | TCS_OWNERDRAWFIXED,
@@ -2232,11 +2350,11 @@ void CreateTaskInterface(HWND window) {
 
     // Disk Tools contains capacity planning and recovery controls.
     HWND advanced = g_pages[1];
-    AddControl(advanced, L"BUTTON", L"Capacity planning", BS_GROUPBOX,
+    g_capacityGroup = AddControl(advanced, L"BUTTON", L"Capacity planning", BS_GROUPBOX,
                25, 15, 1103, 68);
     HWND plan = AddButton(advanced, L"Plan / shrink check", 45, 38, 260, ID_PLAN);
 
-    AddControl(advanced, L"BUTTON", L"Recovery", BS_GROUPBOX,
+    g_recoveryGroup = AddControl(advanced, L"BUTTON", L"Recovery", BS_GROUPBOX,
                25, 100, 1103, 70);
     AddButton(advanced, L"Take offline", 45, 125, 165, ID_OFFLINE);
     AddButton(advanced, L"Bring online", 225, 125, 165, ID_ONLINE);
@@ -2254,7 +2372,7 @@ void CreateTaskInterface(HWND window) {
         L"No active HPA storage",
         SS_LEFT, 24, 575, 1165, 22);
 
-    AddControl(window, L"BUTTON", L"Console", BS_GROUPBOX,
+    g_consoleGroup = AddControl(window, L"BUTTON", L"Console", BS_GROUPBOX,
                18, 600, 1180, 298);
     HWND clear = AddButton(window, L"Clear", 1070, 620, 105, ID_CLEAR_LOG);
     g_output = AddControl(window, L"EDIT",
@@ -2267,14 +2385,47 @@ void CreateTaskInterface(HWND window) {
         22, 910, 1160, 25, ID_STATUS);
     if (!EnableVaultFileDrops(g_vaultList))
         AppendLog(L"File drops could not be enabled. Use Import file instead.\r\n");
+    RefreshControlAvailability();
+}
+
+void RequestAppClose(HWND window, decltype(&MessageBoxW) notify = MessageBoxW) {
+    if (g_busy) {
+        notify(window, L"Wait for the current operation to finish before closing.",
+               L"NothingThere", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (g_direct || g_closePending || g_sessionStale || g_reconnectPending) {
+        notify(window,
+            L"The HPA is still open or its concealment has not been verified.\n\n"
+            L"Use Close & conceal HPA and wait for it to succeed before closing the application.\n\n"
+            L"If concealment fails, follow the recovery instructions and retry. The application will remain open.",
+            L"Close & conceal HPA before exiting", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    CancelInlineRename();
+    DestroyWindow(window);
 }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                                  LPARAM lParam) {
     switch (message) {
         case WM_CREATE:
+            g_mainWindow = window;
             CreateTaskInterface(window);
+            LayoutTaskInterface(window);
             return 0;
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) LayoutTaskInterface(window);
+            return 0;
+        case WM_GETMINMAXINFO: {
+            if (g_fullscreen) return DefWindowProcW(window, message, wParam, lParam);
+            RECT minimum{0, 0, kMinimumClientWidth, kMinimumClientHeight};
+            AdjustWindowRectEx(&minimum, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)),
+                FALSE, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)));
+            auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+            limits->ptMinTrackSize = {minimum.right - minimum.left, minimum.bottom - minimum.top};
+            return 0;
+        }
         case WM_DRAWITEM: {
             const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
             if (draw && DrawActionButton(*draw)) return TRUE;
@@ -2490,21 +2641,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_CLOSE:
-            CancelInlineRename();
-            if (g_busy) {
-                MessageBoxW(window, L"Wait for the current operation to finish before closing.",
-                            L"NothingThere", MB_OK | MB_ICONINFORMATION);
-                return 0;
-            }
-            if (g_sessionStale && !g_closePending && !Confirm(window, L"Editing session no longer valid",
-                L"The drive state was not verified. Exit without changing it? Reopen HPA files or use Close & conceal HPA to verify concealment.")) return 0;
-            if (g_closePending && !Confirm(window, L"Concealment not verified",
-                L"Windows capacity was not verified. Exit and leave the disk offline? You can retry Close & conceal HPA or open HPA files first.")) return 0;
-            if (g_direct && !Confirm(window, L"HPA storage is still exposed",
-                L"Direct edits are saved, but HPA storage has not been concealed. Exit and leave the disk offline? Use Close & conceal HPA to conceal it first.")) return 0;
-            DestroyWindow(window);
+            RequestAppClose(window);
             return 0;
         case WM_DESTROY:
+            g_mainWindow = nullptr;
+            g_fullscreen = false;
             CancelInlineRename();
             ClearVaultPassword();
             if (g_font) DeleteObject(g_font);
@@ -2557,10 +2698,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.7.3",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        L"NothingThere v0.7.4",
+        WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
+    // Keep the initial window within the current monitor's usable desktop.
+    MONITORINFO monitor{sizeof(monitor)};
+    RECT bounds{};
+    if (GetWindowRect(window, &bounds) &&
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const int width = std::min(bounds.right - bounds.left, monitor.rcWork.right - monitor.rcWork.left);
+        const int height = std::min(bounds.bottom - bounds.top, monitor.rcWork.bottom - monitor.rcWork.top);
+        SetWindowPos(window, nullptr,
+            std::max(monitor.rcWork.left, std::min(bounds.left, monitor.rcWork.right - width)),
+            std::max(monitor.rcWork.top, std::min(bounds.top, monitor.rcWork.bottom - height)),
+            width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     ShowWindow(window, showCommand);
     UpdateWindow(window);
 
