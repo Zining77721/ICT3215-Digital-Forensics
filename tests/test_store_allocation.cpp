@@ -295,7 +295,7 @@ void TestInvalidAllocation(const std::string& root) {
     const auto baseline = ReadFile(disk);
     for (const Extent invalid : {Extent{0, 1}, Extent{2048, 1}, Extent{2047, 2}, Extent{2, 0}, Extent{2, UINT64_MAX}}) {
         auto bytes = baseline;
-        std::vector<std::uint8_t> snapshot;
+        nthmem::Bytes snapshot;
         Pack(snapshot, std::uint64_t{1}); Pack(snapshot, std::uint32_t{0}); Pack(snapshot, std::uint32_t{2});
         Pack(snapshot, std::uint64_t{512}); Pack(snapshot, std::int64_t{0});
         Pack(snapshot, std::uint32_t{0}); Pack(snapshot, std::uint32_t{1});
@@ -315,7 +315,7 @@ void TestInvalidAllocation(const std::string& root) {
     }
     // Two well-formed file descriptors must not be allowed to own the same sector.
     auto overlap = baseline;
-    std::vector<std::uint8_t> snapshot;
+    nthmem::Bytes snapshot;
     Pack(snapshot, std::uint64_t{2});
     for (const char name : {'a', 'b'}) {
         Pack(snapshot, std::uint32_t{0}); Pack(snapshot, std::uint32_t{2});

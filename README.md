@@ -1,4 +1,4 @@
-# NothingThere v0.7.4
+# NothingThere v0.8.0
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,13 +12,13 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.7.4.exe
+.\NothingThereApp-v0.8.0.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.7.4.exe`: graphical interface.
+- `NothingThereApp-v0.8.0.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
@@ -176,7 +176,7 @@ Dropping into the current parent leaves the item in place.
 
 ## Encryption and password behaviour
 
-New physical HPA vaults created by v0.7.4 use NTHFS3. Every file is encrypted
+New physical HPA vaults created by v0.8.0 use NTHFS3. Every file is encrypted
 independently with AES-256-GCM. A 256-bit key is derived from the password and a
 random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
 file has a random 96-bit nonce and a 128-bit authentication tag. Files are
@@ -188,8 +188,10 @@ forensic acquisition can still reveal that a NothingThere vault exists and can
 see current paths, logical sizes, timestamps and allocation metadata. This
 version protects file contents, not metadata secrecy or plausible deniability.
 The password is supplied through standard input to the GUI workflow and is never
-placed on its command line or in its audit log. It remains in process memory only
-while the vault is open and is cleared after a successful close or application exit.
+placed on its command line or in its audit log. The GUI retains its main password
+buffer while the vault is open and overwrites that buffer after a successful close
+or normal application exit. This does not guarantee erasure of every copy held by
+Windows or a child process.
 
 | Stored information | Protection in the HPA |
 | --- | --- |
@@ -207,7 +209,7 @@ payload. This conclusion assumes a strong password, correct implementation and n
 plaintext copy elsewhere; password guessing, live-memory capture or an implementation
 flaw remain distinct attack paths.
 
-Existing NTHFS1 v1/v2 vaults are unencrypted. v0.7.4 refuses to treat one as an
+Existing NTHFS1 v1/v2 vaults are unencrypted. v0.8.0 refuses to treat one as an
 encrypted vault; export any required data, erase/reclaim that old vault, and
 create a new password-protected vault. Merely opening an old vault does not
 encrypt it. **Close & conceal HPA** can verify and conceal an already-open legacy
@@ -219,6 +221,61 @@ plaintext files and must be handled separately.
 
 See [Encryption verification](docs/ENCRYPTION_VERIFICATION.md) for the exact
 functional and raw-byte acceptance procedure.
+
+## Plaintext memory cleanup
+
+The text editor reduces plaintext remnants by overwriting selected memory buffers
+with zero bytes (`00`) using `SecureZeroMemory` before releasing them. It does not
+fill memory with random junk or overwrite the entire process.
+
+- Text decoding/encoding strings, save drafts and GUI task input/output buffers
+  use a wiping allocator. Old allocations are also overwritten when these buffers
+  grow, and clearing a protected string erases its retained capacity.
+- The raw editor response is cleared after decoding. The decoded document copy
+  is cleared after the text has been loaded into the Windows editor.
+- When the editor closes, its active text buffer is replaced with an empty buffer;
+  the detached buffer is then overwritten and freed. Windows also discards the
+  undo history, but this is not a verified overwrite of its private undo storage.
+- Backend decrypted-file and save buffers receive similar cleanup. Temporary
+  pipe and file-content sector buffers are overwritten at scope exit.
+
+Cleanup happens when each buffer is no longer needed, rather than only when the
+whole app exits. A failed save keeps the draft visible for recovery. Once wiped
+memory is released, it may be reused for other data, so it need not remain zero
+in a later dump. A native editor-buffer cleanup failure is reported in the audit
+log without including the document contents.
+
+**This reduces plaintext retention; it does not make the app memory-dump proof.**
+Plaintext is present while the editor displays the document and can be captured
+in a live dump. Paths and filenames can remain readable. Windows-managed copies,
+previous native editor allocations, undo/rendering storage, clipboard history,
+paging/hibernation and copies in other processes are outside a comprehensive
+erasure guarantee. Force-killing the app, crashes or power loss can bypass cleanup.
+Previously captured dumps, original files and exported copies are not erased.
+
+### Checking memory dumps
+
+1. Use a harmless text file containing a unique marker such as
+   `HPA_MEMORY_TEST_7F4C19_SECRET`; do not put the marker in its filename.
+2. Run one build at a time. With the marker visibly displayed in the editor,
+   capture a full dump of the GUI process (`NothingThereApp-*.exe`) using its
+   current PID. This is the control capture: the marker should be recoverable.
+3. Close only the text editor, leave the main app running, and immediately capture
+   a second full dump. Afterwards, conceal the HPA and exit normally. Repeat the
+   same sequence with a fresh instance of the other build.
+4. Search each entire dump for the marker in both ASCII/UTF-8 and UTF-16LE. In a
+   hex editor, dots between UTF-16LE letters usually represent zero bytes, not
+   literal periods; use Unicode text search or the corresponding hex bytes.
+
+If the marker is absent from the second dump, report that it
+was not found in that capture, rather than claiming every copy was securely
+erased. Ordinary memory reuse can also remove a marker in an older build.
+
+The automated cleanup tests inspect selected allocations after zeroing but before
+deallocation, while they are still valid to read. This directly checks buffer
+overwriting, rather than inferring it from dump-file offsets. See
+[Plaintext memory cleanup](docs/PLAINTEXT_MEMORY_CLEANUP.md) for implementation
+coverage and verification limits.
 
 ## Storage allocation and compatibility
 
@@ -364,7 +421,8 @@ coordinated erasure, permanent capacity restoration and NTFS extension.
 
 ## Limits and verification
 
-File contents are stored without encryption. The text editor supports UTF-8
+Password-protected NTHFS3 vaults encrypt file contents; legacy vaults remain
+unencrypted. The text editor supports UTF-8
 files up to 1 MiB, including ASCII and UTF-8 with a byte order mark. Other
 encodings without NUL bytes open read-only using the Windows code page. Export
 larger files or files containing NUL bytes for external editing. Editor reads

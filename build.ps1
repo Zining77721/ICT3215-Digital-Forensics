@@ -24,7 +24,7 @@ $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 Push-Location $PSScriptRoot
 try {
-    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.7.5.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib bcrypt.lib' -f $vcvars, $OutputDirectory
+    $build = 'call "{0}" >nul && rc /nologo /fo nothingthere.res src\nothingthere.rc && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\ata_reader_test.cpp /Fe:"{1}\nothingthere.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_store.cpp /Fe:"{1}\nothingthere-store.exe" && cl /nologo /utf-8 /std:c++17 /EHsc /MT /W4 /wd4505 src\nothingthere_gui.cpp nothingthere.res /Fe:"{1}\NothingThereApp-v0.8.0.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''" user32.lib gdi32.lib advapi32.lib comctl32.lib comdlg32.lib shell32.lib bcrypt.lib' -f $vcvars, $OutputDirectory
     & cmd.exe /d /c $build
     if ($LASTEXITCODE -ne 0) {
         throw "C++ build failed with exit code $LASTEXITCODE."
@@ -87,7 +87,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\License.txt') -Destination $sevenZipDependency -Force
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third_party\7-Zip\readme.txt') -Destination $sevenZipDependency -Force
     }
-    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.7.5.exe"
+    Write-Host "Build complete: $OutputDirectory\NothingThereApp-v0.8.0.exe"
 }
 finally {
     Pop-Location

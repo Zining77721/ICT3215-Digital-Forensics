@@ -1,5 +1,6 @@
 // Exercise the real GUI state transitions using hidden controls. No button is
 // clicked, no subprocess is launched, and no physical disk API is called.
+#define NTH_MEMORY_TESTING
 #include "../src/nothingthere_gui.cpp"
 #include <shlobj.h>
 #include <cstring>
@@ -842,6 +843,64 @@ void TestIdleSessionRecovery() {
     Check(CanResumeFileOperation(save, failed), "ZIP source guard did not permit recovery");
 }
 
+std::size_t wipedAllocations{};
+bool wipeContainedNonzero{};
+const void* expectedWipedAddress{};
+bool expectedAddressWiped{};
+
+void ObserveWipedAllocation(const void* memory, std::size_t bytes) {
+    ++wipedAllocations;
+    const auto* data = static_cast<const unsigned char*>(memory);
+    for (std::size_t i = 0; i < bytes; ++i) if (data[i]) wipeContainedNonzero = true;
+    if (memory == expectedWipedAddress) expectedAddressWiped = true;
+}
+
+void TestSensitiveBuffers() {
+    std::array<unsigned char, 64> stackBuffer{};
+    stackBuffer.fill(0x5a);
+    { nthmem::ScopedWipe clearOnExit(stackBuffer); }
+    Check(std::all_of(stackBuffer.begin(), stackBuffer.end(), [](unsigned char c) { return c == 0; }),
+        "stack buffer was not overwritten at scope exit");
+    wipedAllocations = 0;
+    wipeContainedNonzero = false;
+    nthmem::onWipedAllocation = ObserveWipedAllocation;
+    {
+        nthmem::String shortText("secret");
+        const auto object = reinterpret_cast<std::uintptr_t>(&shortText);
+        const auto buffer = reinterpret_cast<std::uintptr_t>(shortText.data());
+        Check(buffer < object || buffer >= object + sizeof(shortText), "short plaintext used inline string storage");
+        expectedWipedAddress = shortText.data();
+        expectedAddressWiped = false;
+        shortText.append("-large-secret", 13);
+        shortText.resize(8192, 'X');
+        Check(expectedAddressWiped, "growing a sensitive string did not wipe its retired allocation");
+        shortText.resize(6);
+        const auto capacity = shortText.capacity();
+        shortText.clear();
+        Check(std::all_of(shortText.data(), shortText.data() + capacity, [](char c) { return c == 0; }),
+            "clearing a shortened string left a plaintext tail");
+        nthmem::String moved(std::move(shortText));
+        shortText += "reused moved-from secret";
+        nthmem::WideString wide(4096, L'Z');
+        wide = L"short replacement";
+        nthmem::Bytes bytes(8192, 0x5a);
+        expectedWipedAddress = bytes.data();
+        expectedAddressWiped = false;
+        bytes.reserve(16384);
+        Check(expectedAddressWiped, "growing a sensitive byte buffer did not wipe its retired allocation");
+        Task task;
+        task.standardInput = "plaintext save draft";
+        TaskResult result;
+        result.output = "plaintext editor response";
+        expectedWipedAddress = result.output.data();
+        expectedAddressWiped = false;
+    }
+    Check(expectedAddressWiped && wipedAllocations >= 8 && !wipeContainedNonzero,
+        "sensitive task/string/vector allocations were not zero before release");
+    expectedWipedAddress = nullptr;
+    nthmem::onWipedAllocation = nullptr;
+}
+
 void TestTextEditor(HWND parent) {
     TextDocument document;
     document.path = L"/folder/notes.txt";
@@ -849,8 +908,10 @@ void TestTextEditor(HWND parent) {
     Check(document.Load("ATA diagnostics\nNTH_EDIT_TEXT 42 " + std::to_string(original.size()) + "\n" + original),
           "editor could not decode a verified file");
     Check(document.text == L"caf\u00e9\r\nline 2\r\nlast" && document.crc == L"42", "editor decoded the wrong text");
-    std::string encoded;
-    Check(document.Encode(document.text + L"!", encoded) && encoded == original + "!", "save lost BOM, Unicode or line endings");
+    nthmem::String encoded;
+    nthmem::WideString edited(document.text);
+    edited += L"!";
+    Check(document.Encode(edited, encoded) && encoded.view() == original + "!", "save lost BOM, Unicode or line endings");
     TextDocument empty, legacy, truncated;
     Check(empty.Load("\nNTH_EDIT_TEXT 0 0\n") && empty.Encode(L"", encoded) && encoded.empty(), "empty file round trip failed");
     Check(legacy.Load("\nNTH_EDIT_TEXT 1 1\n\xff") && legacy.readOnly && !legacy.Encode(L"x", encoded), "legacy text was editable");
@@ -860,13 +921,24 @@ void TestTextEditor(HWND parent) {
                                      TextEditorProcedure, reinterpret_cast<LPARAM>(&document));
     Check(editor != nullptr, "editor dialog creation failed");
     const HWND body = GetDlgItem(editor, IDC_TEXT_BODY);
-    Check(GetText(body) == document.text && !IsWindowEnabled(GetDlgItem(editor, IDOK)), "editor loaded incorrect contents or enabled Save too soon");
+    Check(GetText(body) == L"caf\u00e9\r\nline 2\r\nlast" && document.text.empty() &&
+        !IsWindowEnabled(GetDlgItem(editor, IDOK)), "editor loaded incorrect contents or retained its redundant plaintext copy");
     g_direct = true;
-    SendMessageW(body, EM_SETSEL, document.text.size(), document.text.size());
+    SendMessageW(body, EM_SETSEL, GetWindowTextLengthW(body), GetWindowTextLengthW(body));
     SendMessageW(body, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"!"));
-    Check(IsWindowEnabled(GetDlgItem(editor, IDOK)) && GetText(body) == document.text + L"!", "typing did not enable Save");
+    Check(IsWindowEnabled(GetDlgItem(editor, IDOK)) && GetText(body) == L"caf\u00e9\r\nline 2\r\nlast!", "typing did not enable Save");
+    const auto handle = reinterpret_cast<HLOCAL>(SendMessageW(body, EM_GETHANDLE, 0, 0));
+    expectedWipedAddress = LocalLock(handle);
+    Check(expectedWipedAddress != nullptr, "editor text buffer is unavailable for cleanup");
+    LocalUnlock(handle);
+    expectedAddressWiped = false;
+    wipeContainedNonzero = false;
+    nthmem::onWipedAllocation = ObserveWipedAllocation;
     g_direct = false;
     DestroyWindow(editor);
+    nthmem::onWipedAllocation = nullptr;
+    Check(expectedAddressWiped && !wipeContainedNonzero, "closing the editor did not overwrite its detached text buffer");
+    expectedWipedAddress = nullptr;
     g_textEditor = nullptr;
 }
 
@@ -1007,11 +1079,13 @@ int main() {
         0, 0, 1235, 985, nullptr, nullptr, g_instance, nullptr);
     try {
         Check(parent != nullptr, "hidden test window creation failed");
+        TestSensitiveBuffers();
         CheckVaultButtons(true, true, false, false);
         TestExitGuard(parent);
         TestWindowLayout(parent);
         TestIdleSessionRecovery();
         TestTextEditor(parent);
+        std::cout << "PLAINTEXT BUFFER CLEANUP TESTS PASSED - allocations zeroed before release, growth, short strings, shortened tails, task lifetimes, stack buffers and native editor destruction\n";
         TestDiskDropdown(parent);
         Check(g_size && IsWindowEnabled(g_size), "creation size should initially be editable");
         TaskResult opened;

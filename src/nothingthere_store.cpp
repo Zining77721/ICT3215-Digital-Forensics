@@ -112,12 +112,12 @@ std::uint64_t DataSectors(std::uint64_t bytes) {
     return bytes / kSectorSize + (bytes % kSectorSize != 0);
 }
 
-template<class T> void Pack(std::vector<std::uint8_t>& bytes, const T& value) {
+template<class T> void Pack(nthmem::Bytes& bytes, const T& value) {
     const auto* begin = reinterpret_cast<const std::uint8_t*>(&value);
     bytes.insert(bytes.end(), begin, begin + sizeof(value));
 }
 
-template<class T> bool Unpack(const std::vector<std::uint8_t>& bytes, std::size_t& position, T& value) {
+template<class T> bool Unpack(const nthmem::Bytes& bytes, std::size_t& position, T& value) {
     if (position > bytes.size() || sizeof(value) > bytes.size() - position) return false;
     std::memcpy(&value, bytes.data() + position, sizeof(value));
     position += sizeof(value);
@@ -153,7 +153,7 @@ std::string WinError(DWORD error) {
 }
 
 std::optional<PhysicalStoreTarget> g_physicalTarget;
-std::vector<std::uint8_t> g_storePassword;
+nthmem::Bytes g_storePassword;
 bool g_allowLegacyCloseVerification{};
 bool g_allowLegacyPhysicalAccess{};
 #ifdef NTH_STORE_TESTING
@@ -288,7 +288,7 @@ private:
             if (!AtaTransferSectors28(handle_, baseSector_ + sector, buffer, count, write)) return false;
             if (write) {
                 if (!AtaFlushCache(handle_)) return false;
-                std::vector<std::uint8_t> check(static_cast<std::size_t>(bytes64));
+                nthmem::Bytes check(static_cast<std::size_t>(bytes64));
                 if (!AtaTransferSectors28(handle_, baseSector_ + sector, check.data(), count, false) ||
                     !std::equal(check.begin(), check.end(), buffer)) {
                     std::cerr << "ATA HPA storage write read-back mismatch.\n";
@@ -313,7 +313,7 @@ private:
             // Verify only touched sectors; normal file operations never copy the whole vault.
             if (!FlushFileBuffers(handle_) || !SetFilePointerEx(handle_, offset, nullptr, FILE_BEGIN))
                 return false;
-            std::vector<std::uint8_t> check(static_cast<std::size_t>(bytes64));
+            nthmem::Bytes check(static_cast<std::size_t>(bytes64));
             DWORD read = 0;
             if (!ReadFile(handle_, check.data(), static_cast<DWORD>(bytes64), &read, nullptr) ||
                 read != bytes64 || !std::equal(check.begin(), check.end(), buffer)) {
@@ -469,7 +469,7 @@ public:
             std::string path;
             std::ifstream input;
             std::size_t size{};
-            std::vector<std::uint8_t> data;
+            nthmem::Bytes data;
         };
         std::vector<PendingPut> pending;
         std::set<std::string> destinations;
@@ -485,6 +485,7 @@ public:
             }
             PendingPut item;
             item.path = *path;
+            item.input.rdbuf()->pubsetbuf(nullptr, 0);
             item.input.open(file.first, std::ios::binary | std::ios::ate);
             if (!item.input) {
                 std::cerr << "Cannot open source file. No files imported.\n";
@@ -516,7 +517,7 @@ public:
             }
         }
         auto updated = nodes_;
-        std::map<std::string, std::vector<std::uint8_t>> data;
+        std::map<std::string, nthmem::Bytes> data;
         for (auto& item : pending) {
             updated[item.path] = Node{false, 0, static_cast<std::uint64_t>(item.size),
                                      Crc32(item.data.data(), item.size), Now(), {}};
@@ -542,9 +543,11 @@ public:
             std::cerr << "File does not exist.\n";
             return false;
         }
-        std::vector<std::uint8_t> data;
+        nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
-        std::ofstream stream(output, std::ios::binary | std::ios::trunc);
+        std::ofstream stream;
+        stream.rdbuf()->pubsetbuf(nullptr, 0);
+        stream.open(output, std::ios::binary | std::ios::trunc);
         if (!stream || (!data.empty() &&
                         !stream.write(reinterpret_cast<const char*>(data.data()),
                                       static_cast<std::streamsize>(data.size())))) {
@@ -575,7 +578,7 @@ public:
         for (const auto& item : nodes_) {
             const auto normalized = NormalizePath(item.first);
             if (!normalized || *normalized != item.first) return BadPath();
-            std::vector<std::uint8_t> data;
+            nthmem::Bytes data;
             if (!item.second.directory && !ReadNodeData(item.second, data, true)) {
                 std::cerr << "ZIP export stopped: file integrity check failed for " << item.first << "\n";
                 return false;
@@ -606,7 +609,7 @@ public:
             std::cerr << "Text preview is limited to 1 MiB. Export the file instead.\n";
             return false;
         }
-        std::vector<std::uint8_t> data;
+        nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
         if (std::find(data.begin(), data.end(), static_cast<std::uint8_t>(0)) !=
             data.end()) {
@@ -634,7 +637,7 @@ public:
     }
 
     bool SaveText(const std::string& rawPath, const std::string& originalCrc,
-                  const std::vector<std::uint8_t>& data) {
+                  const nthmem::Bytes& data) {
         const auto path = NormalizePath(rawPath);
         if (!path) return BadPath();
         const auto found = nodes_.find(*path);
@@ -643,7 +646,7 @@ public:
             std::cerr << "The original file changed. Reopen it before saving.\n";
             return false;
         }
-        std::vector<std::uint8_t> original;
+        nthmem::Bytes original;
         if (!ReadNodeData(found->second, original, true)) return false;
         auto updated = nodes_;
         updated[*path] = Node{false, 0, data.size(), Crc32(data.data(), data.size()), Now(), {}};
@@ -724,7 +727,7 @@ public:
         std::size_t checked = 0;
         for (const auto& item : nodes_) {
             if (item.second.directory) continue;
-            std::vector<std::uint8_t> data;
+            nthmem::Bytes data;
             if (!ReadNodeData(item.second, data, true)) {
                 std::cerr << "Verification failed for " << item.first << "\n";
                 return false;
@@ -774,23 +777,23 @@ private:
         std::memcpy(value.reserved + sizeof(value.reserved) - sizeof(header), &header, sizeof(header));
     }
 
-    static std::vector<std::uint8_t> PasswordCheckAad() {
+    static nthmem::Bytes PasswordCheckAad() {
         constexpr char text[] = "NTHFS3-PASSWORD-CHECK-v1";
         return {text, text + sizeof(text) - 1};
     }
 
-    static std::vector<std::uint8_t> FileAad(const Node& node) {
+    static nthmem::Bytes FileAad(const Node& node) {
         constexpr char text[] = "NTHFS3-FILE-v1";
-        std::vector<std::uint8_t> bytes(text, text + sizeof(text) - 1);
+        nthmem::Bytes bytes(text, text + sizeof(text) - 1);
         Pack(bytes, node.dataSize);
         Pack(bytes, node.dataCrc32);
         return bytes;
     }
 
-    static std::vector<std::uint8_t> MetadataAuthenticatedBytes(
-        const Superblock& value, const std::vector<std::uint8_t>& snapshot) {
+    static nthmem::Bytes MetadataAuthenticatedBytes(
+        const Superblock& value, const nthmem::Bytes& snapshot) {
         constexpr char text[] = "NTHFS3-METADATA-v1";
-        std::vector<std::uint8_t> bytes(text, text + sizeof(text) - 1);
+        nthmem::Bytes bytes(text, text + sizeof(text) - 1);
         Pack(bytes, value.totalSectors);
         Pack(bytes, value.nextSequence);
         bytes.insert(bytes.end(), snapshot.begin(), snapshot.end());
@@ -815,7 +818,7 @@ private:
         }
         std::memcpy(header.salt, salt.data(), salt.size());
         std::memcpy(header.verifierNonce, nonce.data(), nonce.size());
-        std::vector<std::uint8_t> empty, ignored;
+        nthmem::Bytes empty, ignored;
         nthcrypto::Tag tag{};
         if (!nthcrypto::Encrypt(encryptionKey_, nonce, empty, PasswordCheckAad(), ignored, tag)) {
             std::cerr << "Could not create the password verifier.\n";
@@ -840,7 +843,7 @@ private:
         std::memcpy(tag.data(), header.verifierTag, tag.size());
         nthcrypto::Key candidate{};
         if (!nthcrypto::DeriveKey(g_storePassword, salt, header.pbkdf2Iterations, candidate)) return false;
-        std::vector<std::uint8_t> empty, ignored;
+        nthmem::Bytes empty, ignored;
         if (!nthcrypto::Decrypt(candidate, nonce, empty, PasswordCheckAad(), tag, ignored)) {
             nthcrypto::Wipe(candidate);
             return false;
@@ -851,9 +854,9 @@ private:
         return true;
     }
 
-    bool EncryptFileData(Node& node, std::vector<std::uint8_t>& data) {
+    bool EncryptFileData(Node& node, nthmem::Bytes& data) {
         if (!encrypted_ || !nthcrypto::Random(node.nonce.data(), node.nonce.size())) return false;
-        std::vector<std::uint8_t> cipher;
+        nthmem::Bytes cipher;
         if (!nthcrypto::Encrypt(encryptionKey_, node.nonce, data, FileAad(node), cipher, node.tag))
             return false;
         nthcrypto::Wipe(data);
@@ -861,8 +864,8 @@ private:
         return true;
     }
 
-    std::vector<std::uint8_t> Serialize(const Nodes& nodes) const {
-        std::vector<std::uint8_t> bytes;
+    nthmem::Bytes Serialize(const Nodes& nodes) const {
+        nthmem::Bytes bytes;
         Pack(bytes, static_cast<std::uint64_t>(nodes.size()));
         for (const auto& entry : nodes) {
             const auto& node = entry.second;
@@ -880,7 +883,7 @@ private:
         return bytes;
     }
 
-    bool SetSnapshotRoot(Superblock& value, const std::vector<std::uint8_t>& bytes,
+    bool SetSnapshotRoot(Superblock& value, const nthmem::Bytes& bytes,
                          const std::vector<std::uint64_t>& sectors) {
         const auto crypto = value.version == kEncryptedVersion ?
             std::optional<CryptoHeader>(ReadCryptoHeader(value)) : std::nullopt;
@@ -908,7 +911,7 @@ private:
         if (std::memcmp(root.magic, "NTHMAP2", 8) != 0 || root.reserved ||
             root.bytes < sizeof(std::uint64_t) || root.bytes > std::numeric_limits<std::size_t>::max() ||
             root.bytes > (super_.totalSectors - 2) * kMetadataPayload) return false;
-        std::vector<std::uint8_t> bytes;
+        nthmem::Bytes bytes;
         if (!root.firstSector) {
             const auto inlineLimit = super_.version == kEncryptedVersion ?
                 kEncryptedInlineSnapshotBytes : kInlineSnapshotBytes;
@@ -1057,7 +1060,7 @@ private:
         return false;
     }
 
-    bool Commit(Nodes updated, const std::map<std::string, std::vector<std::uint8_t>>& data) {
+    bool Commit(Nodes updated, const std::map<std::string, nthmem::Bytes>& data) {
         if (writeFailed_ || super_.nextSequence == std::numeric_limits<std::uint64_t>::max()) return false;
         auto free = FreeExtents();
         for (const auto& item : data) {
@@ -1084,7 +1087,7 @@ private:
         if (allocated > super_.totalSectors || metadataCount > super_.totalSectors - allocated) return NoSpace();
         if (super_.version == kLegacyVersion) {
             for (const auto& entry : nodes_) {
-                std::vector<std::uint8_t> check;
+                nthmem::Bytes check;
                 if (!entry.second.directory && !ReadNodeData(entry.second, check, true)) return false;
             }
         }
@@ -1100,6 +1103,7 @@ private:
             for (const auto& extent : updated.at(item.first).extents) {
                 for (std::uint64_t index = 0; index < extent.count; ++index) {
                     std::array<std::uint8_t, kSectorSize> block{};
+                    nthmem::ScopedWipe wipeBlock(block);
                     const auto count = std::min<std::size_t>(kSectorSize, item.second.size() - offset);
                     if (count) std::memcpy(block.data(), item.second.data() + offset, count);
                     if (!image_.Write(extent.start + index, block.data())) return WriteFailure();
@@ -1109,7 +1113,7 @@ private:
         }
         if (!image_.Flush()) return WriteFailure();
         for (const auto& item : data) {
-            std::vector<std::uint8_t> check;
+            nthmem::Bytes check;
             if (!ReadNodeData(updated.at(item.first), check, true)) return WriteFailure();
         }
         std::size_t offset{};
@@ -1219,7 +1223,7 @@ private:
             } else if (type == RecordType::Rename) {
                 Node payloadNode{false, sector + 1, header.dataSize,
                                  header.dataCrc32, header.timestamp, {}};
-                std::vector<std::uint8_t> payload;
+                nthmem::Bytes payload;
                 if (!ReadNodeData(payloadNode, payload, true)) return false;
                 const std::string newPath(payload.begin(), payload.end());
                 const auto normalizedNew = NormalizePath(newPath);
@@ -1255,7 +1259,7 @@ private:
         for (auto& item : replacements) nodes_.insert(std::move(item));
     }
 
-    bool ReadNodeData(const Node& node, std::vector<std::uint8_t>& data,
+    bool ReadNodeData(const Node& node, nthmem::Bytes& data,
                       bool verifyCrc) {
         if (node.dataSize > std::numeric_limits<std::size_t>::max()) return false;
         auto extents = node.extents;
@@ -1269,6 +1273,7 @@ private:
             for (std::uint64_t index = 0; index < extent.count; ++index) {
                 if (offset >= data.size()) return false;
                 std::array<std::uint8_t, kSectorSize> sector{};
+                nthmem::ScopedWipe wipeSector(sector);
                 if (!image_.Read(extent.start + index, sector.data())) return false;
                 const auto count = std::min<std::size_t>(kSectorSize, data.size() - offset);
                 if (count) std::memcpy(data.data() + offset, sector.data(), count);
@@ -1277,7 +1282,7 @@ private:
         }
         if (offset != data.size()) return false;
         if (super_.version == kEncryptedVersion) {
-            std::vector<std::uint8_t> plain;
+            nthmem::Bytes plain;
             if (!nthcrypto::Decrypt(encryptionKey_, node.nonce, data, FileAad(node), node.tag, plain)) {
                 nthcrypto::Wipe(data);
                 std::cerr << "Encrypted file authentication failed.\n";
@@ -1304,7 +1309,7 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere encrypted filesystem v0.7.4\n\n"
+    std::cout << "NothingThere encrypted filesystem v0.8.0\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
@@ -1323,6 +1328,9 @@ void Usage(const char* executable) {
 
 #ifndef NTH_STORE_TESTING
 int main(int argc, char** argv) {
+    // Avoid CRT pipe buffers retaining copies of passwords and editor drafts.
+    setvbuf(stdin, nullptr, _IONBF, 0);
+    setvbuf(stdout, nullptr, _IONBF, 0);
     struct PasswordCleanup {
         ~PasswordCleanup() { nthcrypto::Wipe(g_storePassword); }
     } passwordCleanup;
@@ -1414,7 +1422,7 @@ int main(int argc, char** argv) {
     const std::string command = argv[1];
     // Read the whole draft before opening the target or emitting ATA diagnostics.
     // A short pipe write must never publish a truncated edit.
-    std::vector<std::uint8_t> draft;
+    nthmem::Bytes draft;
     if (command == "save-text") {
         if (argc != 6 || _setmode(_fileno(stdin), _O_BINARY) == -1) return 1;
         const std::string length = argv[5];

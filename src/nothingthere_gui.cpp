@@ -9,6 +9,7 @@
 #include "numeric_edit.h"
 #include "editor_resource.h"
 #include "text_document.h"
+#include "sensitive_edit.h"
 
 #include <algorithm>
 #include <array>
@@ -86,10 +87,10 @@ struct Task {
     HWND window{};
     std::wstring command;
     std::wstring display;
-    std::string standardInput;
+    nthmem::String standardInput;
     std::string sessionTarget;
     std::wstring resumeCommand;
-    std::string resumeInput;
+    nthmem::String resumeInput;
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
@@ -101,8 +102,8 @@ struct Task {
 struct TaskResult {
     DWORD exitCode{1};
     std::wstring display;
-    std::string output;
-    std::string recoveryLog;
+    nthmem::String output;
+    nthmem::String recoveryLog;
     bool parseVaultList{};
     bool refreshVault{};
     bool directSource{};
@@ -187,17 +188,17 @@ std::string Utf8Secret(const std::wstring& value) {
     return result;
 }
 
-std::string PasswordFramedInput(const std::string& payload = {}) {
+nthmem::String PasswordFramedInput(std::string_view payload = {}) {
     if (g_vaultPassword.empty()) return {};
-    std::string input = "NTHPASS1 " + std::to_string(g_vaultPassword.size()) + "\n";
+    nthmem::String input = "NTHPASS1 " + std::to_string(g_vaultPassword.size()) + "\n";
     input.append(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size());
     input += payload;
     return input;
 }
 
-std::string PasswordLineInput() {
-    if (g_vaultPassword.empty()) return g_legacyNoPassword ? std::string("\n") : std::string{};
-    std::string input(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size());
+nthmem::String PasswordLineInput() {
+    if (g_vaultPassword.empty()) return g_legacyNoPassword ? "\n" : "";
+    nthmem::String input(std::string_view(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size()));
     input.push_back('\n');
     return input;
 }
@@ -212,6 +213,14 @@ std::wstring GetText(HWND control) {
 
 void SetText(HWND control, const std::wstring& value) {
     SetWindowTextW(control, value.c_str());
+}
+
+nthmem::WideString GetSensitiveText(HWND control) {
+    const int length = GetWindowTextLengthW(control);
+    nthmem::WideString value(static_cast<std::size_t>(length) + 1, L'\0');
+    if (length) GetWindowTextW(control, value.data(), length + 1);
+    value.resize(static_cast<std::size_t>(length));
+    return value;
 }
 
 std::wstring SelectedDiskNumber() {
@@ -432,7 +441,7 @@ std::wstring BuildCommand(const std::wstring& executable,
     return command;
 }
 
-std::wstring Utf8ToWide(const std::string& text) {
+std::wstring Utf8ToWide(std::string_view text) {
     if (text.empty()) return {};
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                      static_cast<int>(text.size()), nullptr, 0);
@@ -552,6 +561,7 @@ void RunTaskProcess(const Task& task, TaskResult& result) {
     CloseHandle(inputWrite);
 
     std::array<char, 4096> buffer{};
+    nthmem::ScopedWipe wipePipeBuffer(buffer);
     DWORD read = 0;
     bool reconnectNoticeSent=false;
     while (ReadFile(outputRead, buffer.data(), static_cast<DWORD>(buffer.size()),
@@ -570,12 +580,14 @@ void RunTaskProcess(const Task& task, TaskResult& result) {
     CloseHandle(outputRead);
 }
 
-bool HasOutputLine(const std::string& output, const std::string& line) {
-    std::istringstream lines(output);
-    std::string candidate;
-    while (std::getline(lines, candidate)) {
-        if (!candidate.empty() && candidate.back() == '\r') candidate.pop_back();
+bool HasOutputLine(std::string_view output, std::string_view line) {
+    while (!output.empty()) {
+        const auto end = output.find('\n');
+        auto candidate = output.substr(0, end);
+        if (!candidate.empty() && candidate.back() == '\r') candidate.remove_suffix(1);
         if (candidate == line) return true;
+        if (end == std::string_view::npos) break;
+        output.remove_prefix(end + 1);
     }
     return false;
 }
@@ -600,7 +612,9 @@ void RunWithSessionRecovery(const Task& task, TaskResult& result, RunProcess run
         reopen.standardInput = task.resumeInput;
         TaskResult verified;
         run(reopen, verified);
-        result.recoveryLog = result.output + "\r\nReopening the idle HPA session.\r\n" + verified.output;
+        result.recoveryLog = result.output;
+        result.recoveryLog += "\r\nReopening the idle HPA session.\r\n";
+        result.recoveryLog += verified.output.view();
         if (verified.exitCode == 0 && HasOutputLine(verified.output, "NTH_SESSION_TARGET " + task.sessionTarget)) {
             // Reuse the original arguments and stdin (including any text draft).
             // The repeated source guard still has to pass before the operation starts.
@@ -624,8 +638,8 @@ DWORD WINAPI TaskThread(void* parameter) {
     result->renamedFrom = task->renamedFrom;
     result->parseDiskList = task->parseDiskList;
     RunWithSessionRecovery(*task, *result, RunTaskProcess);
-    PostMessageW(task->window, kTaskComplete, 0,
-                 reinterpret_cast<LPARAM>(result.release()));
+    if (PostMessageW(task->window, kTaskComplete, 0, reinterpret_cast<LPARAM>(result.get())))
+        result.release();
     return 0;
 }
 
@@ -634,7 +648,7 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
                              const std::wstring& resumeTarget = {});
 
 void RunAsync(HWND window, const std::wstring& command,
-              const std::wstring& display, const std::string& input = {},
+              const std::wstring& display, std::string_view input = {},
               bool parseVaultList = false, bool refreshVault = false, bool directSource = false,
               const std::wstring& selectionAfterChange = {}, bool parseDiskList = false,
               const std::wstring& renamedFrom = {}) {
@@ -896,8 +910,8 @@ bool CaptureOpenVaultSize(const TaskResult& result, const std::wstring& output) 
     return true;
 }
 
-std::wstring ReadSessionTarget(const std::string& output) {
-    std::istringstream lines(output);
+std::wstring ReadSessionTarget(std::string_view output) {
+    std::istringstream lines{std::string(output)};
     std::string line, found;
     const std::string prefix = "NTH_SESSION_TARGET ";
     while (std::getline(lines, line)) {
@@ -1126,13 +1140,13 @@ bool PromptVaultPassword(HWND window, bool creating) {
 }
 
 void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
-                 const std::wstring& display, const std::string& input = {}) {
+                 const std::wstring& display, std::string_view input = {}) {
     const auto executable = ToolPath(L"nothingthere.exe");
     RunAsync(window, BuildCommand(executable, arguments), display, input);
 }
 
 void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
-                  const std::wstring& display, bool parseVaultList, const std::string& input) {
+                  const std::wstring& display, bool parseVaultList, std::string_view input) {
     if (!g_direct || arguments.empty()) {
         MessageBoxW(window, L"Open HPA files or prepare HPA storage before managing files.",
                     L"No HPA files open", MB_OK | MB_ICONINFORMATION);
@@ -1151,8 +1165,9 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
     const bool changesContents = operation == L"mkdir" || operation == L"put" || operation == L"put-many" ||
         operation == L"rename" || operation == L"delete" || operation == L"save-text";
     const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
+    const nthmem::String framed = g_legacyNoPassword ? nthmem::String(input) : PasswordFramedInput(input);
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
-             display, g_legacyNoPassword ? input : PasswordFramedInput(input), parseVaultList, changesContents, true,
+             display, framed, parseVaultList, changesContents, true,
              editorOperation ? arguments.at(1) :
                  (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
              false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
@@ -1172,7 +1187,8 @@ INT_PTR CALLBACK TextEditorProcedure(HWND dialog, UINT message, WPARAM wParam, L
         g_textEditor = dialog;
         SetText(dialog, document->path + (document->readOnly ? L" - Read only (non-UTF-8)" : L" - HPA text editor"));
         SendMessageW(body, EM_SETLIMITTEXT, 2 * 1024 * 1024 + 1, 0);
-        SetText(body, document->text);
+        SetWindowTextW(body, document->text.c_str());
+        document->text.clear();
         SendMessageW(body, EM_SETMODIFY, FALSE, 0);
         SendMessageW(body, EM_SETREADONLY, document->readOnly, 0);
         EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
@@ -1180,14 +1196,22 @@ INT_PTR CALLBACK TextEditorProcedure(HWND dialog, UINT message, WPARAM wParam, L
         return FALSE;
     }
     if (!document) return FALSE;
+    if (message == WM_DESTROY) {
+        if (!WipeEditorBuffer(body))
+            WriteAuditLog(L"Text editor buffer cleanup could not be verified.\r\n");
+        document->text.clear();
+        g_textEditor = nullptr;
+        return TRUE;
+    }
     if (message == WM_COMMAND && LOWORD(wParam) == IDC_TEXT_BODY && HIWORD(wParam) == EN_CHANGE) {
         EnableWindow(GetDlgItem(dialog, IDOK), !g_busy && g_direct && !document->readOnly);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
         if (g_busy || !g_direct || g_sessionStale || g_closePending || document->readOnly) return TRUE;
-        std::string bytes;
-        if (!document->Encode(GetText(body), bytes)) {
+        nthmem::String bytes;
+        const auto edited = GetSensitiveText(body);
+        if (!document->Encode(edited, bytes)) {
             MessageBoxW(dialog, L"Use valid Unicode text that fits within 1 MiB when saved as UTF-8.",
                         L"Cannot save text", MB_OK | MB_ICONWARNING);
             return TRUE;
@@ -1795,7 +1819,7 @@ void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& di
                  const std::wstring& size, const std::wstring& serial) {
     const bool needsPassword = action == L"Create" || action == L"Open" || action == L"Close";
     RunAsync(window, WorkflowCommand(action, disk, size, serial), L"Disk workflow: " + action,
-             needsPassword ? PasswordLineInput() : std::string{});
+             needsPassword ? PasswordLineInput() : nthmem::String{});
 }
 
 void ResetGuided() {
@@ -2090,7 +2114,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.7.4", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.8.0", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2535,6 +2559,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 }
                 // Forward diagnostics only. File bytes stay out of console, audit and marker parsers.
                 output += Utf8ToWide(result->output.substr(0, result->output.find("\nNTH_EDIT_TEXT ")));
+                result->output.clear(); // Do not retain a second plaintext copy during the modal editor.
             } else {
                 output = Utf8ToWide(result->output);
             }
@@ -2698,7 +2723,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.7.4",
+        L"NothingThere v0.8.0",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;

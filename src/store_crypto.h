@@ -15,6 +15,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "sensitive_memory.h"
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -45,7 +46,7 @@ inline bool Random(void* destination, std::size_t bytes) {
         BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
 }
 
-inline bool DeriveKey(const std::vector<std::uint8_t>& password,
+inline bool DeriveKey(const nthmem::Bytes& password,
                       const Salt& salt, std::uint32_t iterations, Key& key) {
     if (password.empty() || !iterations || password.size() > kMaxUlong) return false;
     BCRYPT_ALG_HANDLE algorithm = nullptr;
@@ -63,7 +64,7 @@ inline bool DeriveKey(const std::vector<std::uint8_t>& password,
 inline bool AesGcm(const Key& key, const Nonce& nonce,
                    const std::uint8_t* associated, std::size_t associatedBytes,
                    const std::uint8_t* input, std::size_t inputBytes,
-                   std::vector<std::uint8_t>& output, Tag& tag, bool encrypt) {
+                   nthmem::Bytes& output, Tag& tag, bool encrypt) {
     if (associatedBytes > kMaxUlong || inputBytes > kMaxUlong) return false;
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_KEY_HANDLE keyHandle = nullptr;
@@ -108,18 +109,18 @@ inline bool AesGcm(const Key& key, const Nonce& nonce,
 }
 
 inline bool Encrypt(const Key& key, const Nonce& nonce,
-                    const std::vector<std::uint8_t>& plain,
-                    const std::vector<std::uint8_t>& associated,
-                    std::vector<std::uint8_t>& cipher, Tag& tag) {
+                    const nthmem::Bytes& plain,
+                    const nthmem::Bytes& associated,
+                    nthmem::Bytes& cipher, Tag& tag) {
     tag.fill(0);
     return AesGcm(key, nonce, associated.data(), associated.size(),
         plain.data(), plain.size(), cipher, tag, true);
 }
 
 inline bool Decrypt(const Key& key, const Nonce& nonce,
-                    const std::vector<std::uint8_t>& cipher,
-                    const std::vector<std::uint8_t>& associated,
-                    const Tag& expectedTag, std::vector<std::uint8_t>& plain) {
+                    const nthmem::Bytes& cipher,
+                    const nthmem::Bytes& associated,
+                    const Tag& expectedTag, nthmem::Bytes& plain) {
     auto tag = expectedTag;
     const bool result = AesGcm(key, nonce, associated.data(), associated.size(),
         cipher.data(), cipher.size(), plain, tag, false);
@@ -127,7 +128,7 @@ inline bool Decrypt(const Key& key, const Nonce& nonce,
     return result;
 }
 
-inline bool ComputeHmac(const Key& key, const std::vector<std::uint8_t>& data,
+inline bool ComputeHmac(const Key& key, const nthmem::Bytes& data,
                         Hmac& result) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
