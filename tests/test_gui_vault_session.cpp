@@ -901,6 +901,57 @@ void TestSensitiveBuffers() {
     nthmem::onWipedAllocation = nullptr;
 }
 
+void TestVaultPasswordDialogs(HWND parent) {
+    for (const bool limited : {false, true}) {
+        PasswordDialogState state{true};
+        const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(true)), parent,
+            PasswordDialogProcedure, reinterpret_cast<LPARAM>(&state));
+        Check(dialog != nullptr, "vault creation dialog did not load");
+        RECT client{};
+        GetClientRect(dialog, &client);
+        for (const int id : {IDC_VAULT_MAX_ATTEMPTS, IDC_VAULT_ATTEMPT_WINDOW, IDC_VAULT_LOCKOUT_MINUTES}) {
+            const HWND field = GetDlgItem(dialog, id);
+            Check(field && (GetWindowLongPtrW(field, GWL_STYLE) & (WS_VISIBLE | WS_TABSTOP)) ==
+                           (WS_VISIBLE | WS_TABSTOP) && IsWindowEnabled(field),
+                "creation dialog is missing an editable lockout field");
+            RECT bounds{};
+            GetWindowRect(field, &bounds);
+            MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&bounds), 2);
+            Check(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right &&
+                  bounds.bottom <= client.bottom, "lockout field is clipped by the dialog");
+            Check(GetText(field).empty(), "lockout fields should start blank");
+        }
+        SetDlgItemTextW(dialog, IDC_VAULT_PASSWORD, L"Sample vault password");
+        SetDlgItemTextW(dialog, IDC_VAULT_PASSWORD_CONFIRM, L"Sample vault password");
+        if (limited) {
+            SetDlgItemTextW(dialog, IDC_VAULT_MAX_ATTEMPTS, L"3");
+            SetDlgItemTextW(dialog, IDC_VAULT_ATTEMPT_WINDOW, L"10");
+            SetDlgItemTextW(dialog, IDC_VAULT_LOCKOUT_MINUTES, L"5");
+        }
+        SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+        Check(!state.password.empty() && GetText(GetDlgItem(dialog, IDC_VAULT_PASSWORD)).empty(),
+            "vault creation did not accept and clear the password field");
+        DestroyWindow(dialog);
+        Check(state.unlock.maxAttempts == (limited ? 3u : 0u) &&
+              state.unlock.attemptWindowMinutes == (limited ? 10u : 0u) &&
+              state.unlock.lockoutMinutes == (limited ? 5u : 0u),
+            "lockout settings did not match the submitted fields");
+        const auto command = WorkflowCommand(L"Create", L"1", L"64", L"ATA-FIXTURE", {}, state.unlock);
+        Check((command.find(L"-MaxUnlockAttempts") != std::wstring::npos) == limited &&
+              (command.find(L"-AttemptWindowMinutes") != std::wstring::npos) == limited &&
+              (command.find(L"-LockoutMinutes") != std::wstring::npos) == limited,
+            "creation arguments did not match the selected lockout mode");
+    }
+
+    PasswordDialogState unlock{};
+    const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(false)), parent,
+        PasswordDialogProcedure, reinterpret_cast<LPARAM>(&unlock));
+    Check(dialog && GetDlgItem(dialog, IDC_VAULT_PASSWORD) && !GetDlgItem(dialog, IDC_VAULT_MAX_ATTEMPTS) &&
+          !GetDlgItem(dialog, IDC_VAULT_ATTEMPT_WINDOW) &&
+          !GetDlgItem(dialog, IDC_VAULT_LOCKOUT_MINUTES), "unlock dialog did not load its password-only layout");
+    DestroyWindow(dialog);
+}
+
 void TestTextEditor(HWND parent) {
     TextDocument document;
     document.path = L"/folder/notes.txt";
@@ -1084,6 +1135,8 @@ int main() {
         TestExitGuard(parent);
         TestWindowLayout(parent);
         TestIdleSessionRecovery();
+        TestVaultPasswordDialogs(parent);
+        std::cout << "VAULT PASSWORD DIALOG TESTS PASSED - visible creation fields, blank and configured settings, password cleanup and unlock layout\n";
         TestTextEditor(parent);
         std::cout << "PLAINTEXT BUFFER CLEANUP TESTS PASSED - allocations zeroed before release, growth, short strings, shortened tails, task lifetimes, stack buffers and native editor destruction\n";
         TestDiskDropdown(parent);

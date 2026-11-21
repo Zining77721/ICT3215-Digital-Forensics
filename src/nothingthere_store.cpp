@@ -417,6 +417,7 @@ public:
         std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
             return a.nextSequence > b.nextSequence;
         });
+        bool rejectedPassword = false, acceptedPassword = false;
         for (const auto& candidate : candidates) {
             super_ = candidate;
             nodes_.clear(); metadataSectors_.clear();
@@ -424,9 +425,15 @@ public:
             if (super_.version == kEncryptedVersion) {
                 if (g_storePassword.empty()) {
                     std::cerr << "This NTHFS3 vault is encrypted. Supply its password.\n";
+                    std::cerr << "NTH_PASSWORD_REJECTED\n";
                     return false;
                 }
-                if (!UnlockEncryption(super_)) continue;
+                bool tagMismatch = false;
+                if (!UnlockEncryption(super_, tagMismatch)) {
+                    rejectedPassword |= tagMismatch;
+                    continue;
+                }
+                acceptedPassword = true;
             } else if (!g_storePassword.empty()) {
                 if (!g_allowLegacyCloseVerification) {
                     std::cerr << "This is an unencrypted legacy vault, not an NTHFS3 encrypted vault.\n";
@@ -441,6 +448,7 @@ public:
             matchingRoots_[1] = two && std::memcmp(&*two, &candidate, sizeof(candidate)) == 0;
             return true;
         }
+        if (rejectedPassword && !acceptedPassword) std::cerr << "NTH_PASSWORD_REJECTED\n";
         std::cerr << (g_storePassword.empty() ? "No valid filesystem snapshot was found.\n" :
             "Unlock failed: the password is incorrect or encrypted storage is damaged.\n");
         return false;
@@ -831,7 +839,7 @@ private:
         return true;
     }
 
-    bool UnlockEncryption(const Superblock& value) {
+    bool UnlockEncryption(const Superblock& value, bool& tagMismatch) {
         const auto header = ReadCryptoHeader(value);
         if (std::memcmp(header.magic, "NTHENC3", 7) != 0 ||
             header.pbkdf2Iterations < 100000 || header.pbkdf2Iterations > 10000000) return false;
@@ -842,14 +850,11 @@ private:
         std::memcpy(nonce.data(), header.verifierNonce, nonce.size());
         std::memcpy(tag.data(), header.verifierTag, tag.size());
         nthcrypto::Key candidate{};
+        nthmem::ScopedWipe wipeCandidate(candidate);
         if (!nthcrypto::DeriveKey(g_storePassword, salt, header.pbkdf2Iterations, candidate)) return false;
         nthmem::Bytes empty, ignored;
-        if (!nthcrypto::Decrypt(candidate, nonce, empty, PasswordCheckAad(), tag, ignored)) {
-            nthcrypto::Wipe(candidate);
-            return false;
-        }
+        if (!nthcrypto::Decrypt(candidate, nonce, empty, PasswordCheckAad(), tag, ignored, &tagMismatch)) return false;
         encryptionKey_ = candidate;
-        nthcrypto::Wipe(candidate);
         encrypted_ = true;
         return true;
     }
@@ -1309,7 +1314,7 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere encrypted filesystem v0.8.0\n\n"
+    std::cout << "NothingThere encrypted filesystem v0.8.2\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"

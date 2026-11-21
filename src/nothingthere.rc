@@ -14,17 +14,57 @@ BEGIN
     PUSHBUTTON "Close", IDCANCEL, 307, 211, 61, 16
 END
 
-IDD_VAULT_PASSWORD DIALOGEX 0, 0, 285, 126
+IDD_VAULT_PASSWORD DIALOGEX 0, 0, 285, 82
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Encrypted HPA password"
+CAPTION "Unlock HPA vault"
 FONT 9, "Segoe UI"
 BEGIN
     LTEXT "Enter the vault password. Leave blank only for an existing legacy unencrypted vault.", -1, 10, 9, 265, 18
     LTEXT "Password", -1, 10, 34, 72, 12
     EDITTEXT IDC_VAULT_PASSWORD, 85, 31, 190, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Confirm", IDC_VAULT_PASSWORD_CONFIRM_LABEL, 10, 60, 72, 12
-    EDITTEXT IDC_VAULT_PASSWORD_CONFIRM, 85, 57, 190, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Encrypted: minimum 12 printable ASCII characters. Legacy unencrypted: leave blank.", -1, 10, 82, 265, 17
-    DEFPUSHBUTTON "Continue", IDOK, 153, 104, 58, 16
-    PUSHBUTTON "Cancel", IDCANCEL, 217, 104, 58, 16
+    DEFPUSHBUTTON "Unlock", IDOK, 153, 58, 58, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 217, 58, 58, 16
+END
+
+IDD_CREATE_VAULT_PASSWORD DIALOGEX 0, 0, 310, 187
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Create vault password and retry settings"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Use at least 12 printable ASCII characters for the vault password.", -1, 10, 9, 290, 14
+    LTEXT "Password", -1, 10, 31, 82, 12
+    EDITTEXT IDC_VAULT_PASSWORD, 100, 27, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Confirm password", -1, 10, 55, 82, 12
+    EDITTEXT IDC_VAULT_PASSWORD_CONFIRM, 100, 51, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    GROUPBOX "Optional password lockout", -1, 10, 76, 290, 82
+    LTEXT "Max failed attempts (blank = unlimited)", -1, 20, 91, 205, 13
+    EDITTEXT IDC_VAULT_MAX_ATTEMPTS, 230, 87, 60, 18, ES_NUMBER | WS_TABSTOP
+    LTEXT "Count failures within the last (minutes)", -1, 20, 113, 205, 13
+    EDITTEXT IDC_VAULT_ATTEMPT_WINDOW, 230, 109, 60, 18, ES_NUMBER | WS_TABSTOP
+    LTEXT "Lockout duration (minutes)", -1, 20, 135, 205, 13
+    EDITTEXT IDC_VAULT_LOCKOUT_MINUTES, 230, 131, 60, 18, ES_NUMBER | WS_TABSTOP
+    DEFPUSHBUTTON "Continue", IDOK, 178, 165, 58, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 242, 165, 58, 16
+END
+
+1 VERSIONINFO
+FILEVERSION 0,8,2,0
+PRODUCTVERSION 0,8,2,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "NothingThere"
+            VALUE "FileVersion", "0.8.2"
+            VALUE "ProductName", "NothingThere"
+            VALUE "ProductVersion", "0.8.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
 END

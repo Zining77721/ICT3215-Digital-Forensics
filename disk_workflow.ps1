@@ -6,7 +6,10 @@ param(
     [ValidatePattern('^[0-9A-F]{64}$')][string]$ResumeTarget,
     [switch]$Confirmed,
     [switch]$WaitForReconnect,
-    [switch]$PasswordStdin
+    [switch]$PasswordStdin,
+    [ValidateRange(0,999)][int]$MaxUnlockAttempts = 0,
+    [ValidateRange(0,10080)][int]$LockoutMinutes = 0,
+    [ValidateRange(0,10080)][int]$AttemptWindowMinutes = 0
 )
 
 # Windows Storage handles NTFS relocation and partition resizing together.
@@ -56,6 +59,8 @@ function Invoke-NthBackend {
     if ($LASTEXITCODE -ne 0) {
         $failure = [InvalidOperationException]::new("Backend failed ($LASTEXITCODE): $($output -join [Environment]::NewLine)")
         $failure.Data['BackendExitCode'] = $LASTEXITCODE
+        $failure.Data['PasswordRejected'] = $Store -and ($LASTEXITCODE -eq 2) -and
+            (@($output | Where-Object { "$_" -ceq 'NTH_PASSWORD_REJECTED' }).Count -gt 0)
         throw $failure
     }
     return $output
@@ -127,9 +132,13 @@ function Write-HpaPolicy {
     # This receipt records an accepted/IDENTIFY-verified non-volatile command.
     # It is not proof of power-cycle survival and is never used as a raw-write address.
     $path = Get-HpaPolicyPath $Serial
-    $temporary = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     $record = [ordered]@{ Version=1; AtaSerial=$Serial.Trim().ToUpperInvariant(); Identity=$Identity;
         NativeBytes=$NativeBytes; HiddenMiB=$HiddenMiB; Mode=$Mode; Exposed=$Exposed; ReclaimMiB=$ReclaimMiB; Time=[DateTime]::UtcNow.ToString('o') }
+    Write-AtomicJson $path $record
+}
+
+function Write-AtomicJson($Path, $Record) {
+    $temporary = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $record | ConvertTo-Json | Set-Content -LiteralPath $temporary -Encoding UTF8
         # A virus scanner/indexer can briefly hold the previous receipt. Retry
@@ -145,6 +154,76 @@ function Write-HpaPolicy {
             }
         }
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
+}
+
+function Get-UnlockPolicyPath([string]$Serial) {
+    (Get-HpaPolicyPath $Serial) -replace '\.json$', '-unlock.json'
+}
+
+function Read-UnlockPolicy($Path, $Target) {
+    if (!(Test-Path -LiteralPath $Path)) { return $null }
+    $record = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($record.Version -notin @(1,2) -or $record.Target -cne $Target -or
+        $record.MaxAttempts -notin (1..999) -or $record.Minutes -lt 1 -or $record.Minutes -gt 10080 -or
+        $record.Failures -lt 0 -or $record.Failures -gt $record.MaxAttempts -or
+        $record.Until -lt 0 -or ($record.Failures -eq $record.MaxAttempts) -ne ($record.Until -gt 0)) {
+        throw 'Saved unlock policy is invalid or belongs to another vault.'
+    }
+    if ($record.Version -eq 2 -and
+        ($record.WindowMinutes -notin (1..10080) -or $record.FailedAt -isnot [array] -or
+         $record.FailedAt.Count -ne $record.Failures -or
+         @($record.FailedAt | Where-Object { ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -le 0 }).Count -ne 0)) {
+        throw 'Saved unlock attempt window is invalid.'
+    }
+    return $record
+}
+
+function Get-UnlockTime {
+    [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+}
+
+function Assert-UnlockAvailable($Policy) {
+    if ($Policy -and $Policy.Until -gt (Get-UnlockTime)) {
+        $until = [DateTimeOffset]::FromUnixTimeSeconds($Policy.Until).ToLocalTime()
+        Write-Host 'NTH_UNLOCK_LOCKED'
+        $failure = [InvalidOperationException]::new("Vault unlock is locked until $($until.ToString('yyyy-MM-dd HH:mm:ss zzz')).")
+        $failure.Data['UnlockLocked'] = $true
+        throw $failure
+    }
+}
+
+function Confirm-VaultAccess($Arguments, $Path, $Policy) {
+    Assert-UnlockAvailable $Policy
+    if ($Policy -and $Policy.Until -gt 0) {
+        $Policy.Until = 0
+        $Policy.Failures = 0
+        if ($Policy.Version -eq 2) { $Policy.FailedAt = @() }
+    }
+    try { Invoke-NthBackend -Store -Arguments $Arguments | Write-Host }
+    catch {
+        if ($Policy -and $_.Exception.Data['PasswordRejected']) {
+            $now = Get-UnlockTime
+            if ($Policy.Version -eq 2) {
+                $cutoff = $now - $Policy.WindowMinutes * 60
+                $Policy.FailedAt = @($Policy.FailedAt | Where-Object { $_ -gt $cutoff }) + @($now)
+                $Policy.Failures = $Policy.FailedAt.Count
+            } else {
+                $Policy.Failures++
+            }
+            if ($Policy.Failures -eq $Policy.MaxAttempts) {
+                $Policy.Until = $now + $Policy.Minutes * 60
+            }
+            Write-AtomicJson $Path $Policy
+            Assert-UnlockAvailable $Policy
+            Write-Host "Password rejected. Attempts remaining: $($Policy.MaxAttempts - $Policy.Failures)."
+        }
+        throw
+    }
+    if ($Policy) {
+        $Policy.Failures = 0
+        if ($Policy.Version -eq 2) { $Policy.FailedAt = @() }
+        Write-AtomicJson $Path $Policy
+    }
 }
 
 function Get-DetectedVaultSize {
@@ -359,10 +438,10 @@ function Save-WorkflowStage {
     Write-Host "[$Operation] $Stage"
 }
 
-function Invoke-VaultWorkflow {
+function Invoke-VaultWorkflowCore {
     param([ValidateSet('Plan','Prepare','Create','Open','Close','Online','Destroy')][string]$Operation,
           [int]$Number, [UInt64]$HiddenMiB, [string]$Serial, [bool]$Approved, [bool]$Wait = $false,
-          [string]$ResumeKey = '')
+          [string]$ResumeKey, [int]$MaxAttempts, [int]$CooldownMinutes, [int]$WindowMinutes)
     if ([string]::IsNullOrWhiteSpace($Serial)) { throw 'Run Test ATA first; an exact ATA serial is required.' }
     if ($Number -lt 0 -or $Number -gt 63 -or
         ($Operation -ne 'Open' -and ($HiddenMiB -lt 1 -or $HiddenMiB -gt 131071))) {
@@ -389,6 +468,10 @@ function Invoke-VaultWorkflow {
         Write-Host '[Open] Restoring the verified editing session for the pending file operation.'
     } elseif ($Operation -eq 'Open') { $HiddenMiB = Get-DetectedVaultSize $initial.Ata $policy }
     $hiddenBytes = $HiddenMiB * 1MB
+    $unlockPath = Get-UnlockPolicyPath $Serial
+    $unlockTarget = Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB
+    $unlockPolicy = if ($Operation -in @('Open','Close')) { Read-UnlockPolicy $unlockPath $unlockTarget }
+    if ($Operation -eq 'Open') { Assert-UnlockAvailable $unlockPolicy }
     if ($hiddenBytes -ge $initial.Ata.Native) { throw 'HPA storage must be smaller than the disk.' }
     if ($policy -and $policy.Mode -eq 'Hidden' -and [UInt64]$policy.HiddenMiB -ne $HiddenMiB) {
         if ($Operation -in @('Plan','Prepare','Create')) {
@@ -418,6 +501,7 @@ function Invoke-VaultWorkflow {
                     Write-Host 'The recorded closed boundary is missing. Persistence has not survived or was changed externally; a persistent command is required again.'
                 }
                 if (!$persistentKnown -or $existing -eq 0) {
+                    Assert-UnlockAvailable $unlockPolicy
                     # Existing v0.4 boundaries may be volatile. Expose and verify
                     # before explicitly migrating them to the persistent form.
                     if ($existing -ne 0) {
@@ -428,7 +512,7 @@ function Invoke-VaultWorkflow {
                     # Close must also be able to verify and safely conceal a
                     # pre-v0.7 legacy vault. The backend emits an explicit
                     # unencrypted warning and permits no mutation in this mode.
-                    Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify-for-close') | Write-Host
+                    Confirm-VaultAccess @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify-for-close') $unlockPath $unlockPolicy
                     $check = Get-GuardedDisk $Number $Serial $identity
                     if ($check.Ata.Current -ne $initial.Ata.Native) { throw 'ATA capacity changed before concealment.' }
                     $command = if ($persistentKnown) { '--conceal-session' } else { '--create-hpa' }
@@ -483,7 +567,26 @@ function Invoke-VaultWorkflow {
                 }
                 # Windows/SCSI may retain the smaller power-on capacity. All file
                 # I/O uses bounded SAT commands and NTFS remains offline.
-                Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify') | Write-Host
+                try {
+                    Confirm-VaultAccess @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify') $unlockPath $unlockPolicy
+                } catch {
+                    if ($unlockPolicy -and $existing -eq $hiddenBytes -and $policy -and $policy.Mode -eq 'Hidden' -and
+                        ($_.Exception.Data['PasswordRejected'] -or $_.Exception.Data['UnlockLocked'])) {
+                        try {
+                            $fresh = Get-GuardedDisk $Number $Serial $identity
+                            if (!$fresh.Disk.IsOffline -or $fresh.Ata.Native -ne $initial.Ata.Native -or
+                                $fresh.Ata.Current -ne $fresh.Ata.Native) { throw 'Disk state changed before re-concealment.' }
+                            Invoke-NthBackend -Arguments @('--conceal-session','--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) `
+                                -InputText "CREATE HPA PHYSICALDRIVE$Number" | Write-Host
+                            $fresh = Get-GuardedDisk $Number $Serial $identity
+                            if ($fresh.Ata.Current -ne $initial.Ata.Current) { throw 'The original HPA boundary could not be verified.' }
+                            Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden'
+                        } catch {
+                            Write-Host "Could not verify re-concealment after the failed unlock. The disk remains offline. $($_.Exception.Message)"
+                        }
+                    }
+                    throw
+                }
                 $verified = Get-GuardedDisk $Number $Serial $identity
                 if (!$verified.Disk.IsOffline -or $verified.Ata.Native -ne $initial.Ata.Native -or $verified.Ata.Current -ne $initial.Ata.Native) {
                     throw 'ATA capacity changed during stored-file verification. Disk left offline.'
@@ -538,6 +641,7 @@ function Invoke-VaultWorkflow {
                 }
             } else { Write-Host 'No NTFS partition exists to extend; native capacity is available.' }
             Write-HpaPolicy $Serial $identity $initial.Ata.Native 0 'Native'
+            if (Test-Path -LiteralPath $unlockPath) { Remove-Item -LiteralPath $unlockPath }
             Save-WorkflowStage $Number $Serial $Operation 'Complete: HPA storage erased, native capacity available, NTFS extended if present' $HiddenMiB
             return
         }
@@ -587,6 +691,16 @@ function Invoke-VaultWorkflow {
         if ($Operation -eq 'Create') {
             Save-WorkflowStage $Number $Serial $Operation 'Initialising filesystem directly in reserved sectors' $HiddenMiB
             Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'create') | Write-Host
+            if ($MaxAttempts -gt 0) {
+                $receipt = [ordered]@{ Version=1; Target=$unlockTarget;
+                    MaxAttempts=$MaxAttempts; Minutes=$CooldownMinutes; Failures=0; Until=0 }
+                if ($WindowMinutes -gt 0) {
+                    $receipt.Version = 2
+                    $receipt['WindowMinutes'] = $WindowMinutes
+                    $receipt['FailedAt'] = @()
+                }
+                Write-AtomicJson $unlockPath $receipt
+            } elseif (Test-Path -LiteralPath $unlockPath) { Remove-Item -LiteralPath $unlockPath }
         }
         Save-WorkflowStage $Number $Serial $Operation 'Prepared; disk offline and native range exposed' $HiddenMiB
         if ($Operation -eq 'Create') { Write-Host "NTH_SESSION_TARGET $(Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB)" }
@@ -609,10 +723,34 @@ function Invoke-VaultWorkflow {
     }
 }
 
+function Invoke-VaultWorkflow {
+    param([string]$Operation, [int]$Number, [UInt64]$HiddenMiB, [string]$Serial,
+          [bool]$Approved, [bool]$Wait = $false, [string]$ResumeKey = '',
+          [ValidateRange(0,999)][int]$MaxAttempts = 0, [ValidateRange(0,10080)][int]$CooldownMinutes = 0,
+          [ValidateRange(0,10080)][int]$WindowMinutes = 0)
+    if (($MaxAttempts -gt 0) -ne ($CooldownMinutes -gt 0) -or
+        ($WindowMinutes -gt 0 -and $MaxAttempts -eq 0) -or
+        ($MaxAttempts -gt 0 -and $Operation -ne 'Create')) {
+        throw 'Set both the maximum attempts and lockout minutes when creating a vault.'
+    }
+    $key = [IO.Path]::GetFileNameWithoutExtension((Get-HpaPolicyPath $Serial))
+    $mutex = [Threading.Mutex]::new($false, "Global\NothingThere-$key")
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Another NothingThere disk workflow is running for this drive.' }
+        Invoke-VaultWorkflowCore $Operation $Number $HiddenMiB $Serial $Approved $Wait $ResumeKey $MaxAttempts $CooldownMinutes $WindowMinutes
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget }
+    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget $MaxUnlockAttempts $LockoutMinutes $AttemptWindowMinutes }
     catch {
         [Console]::Error.WriteLine("[$Action] $($_.Exception.Message)")
         exit 1
     }
+    finally { $script:VaultPassword = '' }
 }

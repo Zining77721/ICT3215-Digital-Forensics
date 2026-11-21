@@ -167,7 +167,7 @@ std::vector<HWND> g_actionButtons;
 std::vector<HWND> g_pages;
 GuidedState g_guided;
 std::vector<DiskChoice> g_diskChoices;
-std::vector<std::uint8_t> g_vaultPassword;
+nthmem::Bytes g_vaultPassword;
 bool g_legacyNoPassword{};
 
 void ClearVaultPassword() {
@@ -177,12 +177,12 @@ void ClearVaultPassword() {
     g_legacyNoPassword = false;
 }
 
-std::string Utf8Secret(const std::wstring& value) {
+nthmem::String Utf8Secret(std::wstring_view value) {
     if (value.empty()) return {};
     const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
         static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
     if (size <= 0) return {};
-    std::string result(static_cast<std::size_t>(size), '\0');
+    nthmem::String result(static_cast<std::size_t>(size), '\0');
     if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
             static_cast<int>(value.size()), result.data(), size, nullptr, nullptr)) return {};
     return result;
@@ -643,9 +643,15 @@ DWORD WINAPI TaskThread(void* parameter) {
     return 0;
 }
 
+struct UnlockSettings {
+    unsigned maxAttempts{};
+    unsigned attemptWindowMinutes{};
+    unsigned lockoutMinutes{};
+};
+
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
-                             const std::wstring& resumeTarget = {});
+                             const std::wstring& resumeTarget = {}, UnlockSettings unlock = {});
 
 void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& display, std::string_view input = {},
@@ -1056,9 +1062,14 @@ bool Confirm(HWND window, const wchar_t* title, const std::wstring& message) {
 
 struct PasswordDialogState {
     bool creating{};
-    std::vector<std::uint8_t> password;
+    nthmem::Bytes password;
     bool legacyNoPassword{};
+    UnlockSettings unlock;
 };
+
+int VaultPasswordDialogResource(bool creating) {
+    return creating ? IDD_CREATE_VAULT_PASSWORD : IDD_VAULT_PASSWORD;
+}
 
 INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<PasswordDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
@@ -1066,21 +1077,35 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
         state = reinterpret_cast<PasswordDialogState*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         SendDlgItemMessageW(dialog, IDC_VAULT_PASSWORD, EM_SETLIMITTEXT, 128, 0);
-        SendDlgItemMessageW(dialog, IDC_VAULT_PASSWORD_CONFIRM, EM_SETLIMITTEXT, 128, 0);
-        if (!state->creating) {
-            ShowWindow(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM_LABEL), SW_HIDE);
-            ShowWindow(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM), SW_HIDE);
-            SetWindowTextW(dialog, L"Unlock HPA vault");
-        } else {
-            SetWindowTextW(dialog, L"Create encrypted HPA password");
+        if (state->creating) {
+            SendDlgItemMessageW(dialog, IDC_VAULT_PASSWORD_CONFIRM, EM_SETLIMITTEXT, 128, 0);
+            nthgui::AttachNumericEdit(GetDlgItem(dialog, IDC_VAULT_MAX_ATTEMPTS));
+            nthgui::AttachNumericEdit(GetDlgItem(dialog, IDC_VAULT_ATTEMPT_WINDOW));
+            nthgui::AttachNumericEdit(GetDlgItem(dialog, IDC_VAULT_LOCKOUT_MINUTES));
         }
         SetFocus(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
         return FALSE;
     }
     if (!state) return FALSE;
     if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
-        auto password = GetText(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
-        auto confirmation = GetText(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM));
+        if (state->creating && GetWindowTextLengthW(GetDlgItem(dialog, IDC_VAULT_MAX_ATTEMPTS))) {
+            BOOL attemptsValid{}, windowValid{}, minutesValid{};
+            const UINT attempts = GetDlgItemInt(dialog, IDC_VAULT_MAX_ATTEMPTS, &attemptsValid, FALSE);
+            const UINT window = GetDlgItemInt(dialog, IDC_VAULT_ATTEMPT_WINDOW, &windowValid, FALSE);
+            const UINT minutes = GetDlgItemInt(dialog, IDC_VAULT_LOCKOUT_MINUTES, &minutesValid, FALSE);
+            if (!attemptsValid || attempts < 1 || attempts > 999 ||
+                !windowValid || window < 1 || window > 10080 ||
+                !minutesValid || minutes < 1 || minutes > 10080) {
+                MessageBoxW(dialog, L"Enter 1–999 failed attempts. Set both the attempt window and lockout duration to 1–10,080 minutes. Leave max attempts blank for unlimited retries.",
+                    L"Check retry settings", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            state->unlock = {attempts, window, minutes};
+        } else {
+            state->unlock = {};
+        }
+        auto password = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
+        auto confirmation = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM));
         if (!state->creating && password.empty()) {
             state->legacyNoPassword = true;
             SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
@@ -1099,14 +1124,12 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
                 L"Unsupported password character", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
-        if (state->creating && password != confirmation) {
+        if (state->creating && password.view() != confirmation.view()) {
             MessageBoxW(dialog, L"The passwords do not match.",
                 L"Password mismatch", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
-        auto utf8 = Utf8Secret(password);
-        SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
-        SecureZeroMemory(confirmation.data(), confirmation.size() * sizeof(wchar_t));
+        auto utf8 = Utf8Secret(password.view());
         if (utf8.size() < 12 || utf8.size() > 1024) {
             if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
             MessageBoxW(dialog, L"The password could not be encoded securely.",
@@ -1129,13 +1152,14 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
     return FALSE;
 }
 
-bool PromptVaultPassword(HWND window, bool creating) {
+bool PromptVaultPassword(HWND window, bool creating, UnlockSettings* unlock = nullptr) {
     PasswordDialogState state{creating};
-    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_VAULT_PASSWORD), window,
+    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(creating)), window,
             PasswordDialogProcedure, reinterpret_cast<LPARAM>(&state)) != IDOK) return false;
     ClearVaultPassword();
     g_vaultPassword = std::move(state.password);
     g_legacyNoPassword = state.legacyNoPassword;
+    if (unlock) *unlock = state.unlock;
     return !g_vaultPassword.empty() || g_legacyNoPassword;
 }
 
@@ -1798,7 +1822,8 @@ std::wstring OfflineCommand(const std::wstring& disk) {
 
 
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
-                             const std::wstring& size, const std::wstring& serial, const std::wstring& resumeTarget) {
+                             const std::wstring& size, const std::wstring& serial,
+                             const std::wstring& resumeTarget, UnlockSettings unlock) {
     // Process-scoped policy permits our locally built script without altering machine policy.
     std::vector<std::wstring> args{L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"RemoteSigned", L"-File",
         ToolPath(L"disk_workflow.ps1"), L"-Action", action, L"-DiskNumber", disk,
@@ -1812,13 +1837,18 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
         args.push_back(L"-PasswordStdin");
     if (action == L"Close" || action == L"Destroy") args.push_back(L"-WaitForReconnect");
     if (!resumeTarget.empty()) { args.push_back(L"-ResumeTarget"); args.push_back(resumeTarget); }
+    if (action == L"Create" && unlock.maxAttempts) {
+        args.insert(args.end(), {L"-MaxUnlockAttempts", std::to_wstring(unlock.maxAttempts),
+                                 L"-AttemptWindowMinutes", std::to_wstring(unlock.attemptWindowMinutes),
+                                 L"-LockoutMinutes", std::to_wstring(unlock.lockoutMinutes)});
+    }
     return BuildCommand(L"powershell.exe", args);
 }
 
 void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& disk,
-                 const std::wstring& size, const std::wstring& serial) {
+                 const std::wstring& size, const std::wstring& serial, UnlockSettings unlock = {}) {
     const bool needsPassword = action == L"Create" || action == L"Open" || action == L"Close";
-    RunAsync(window, WorkflowCommand(action, disk, size, serial), L"Disk workflow: " + action,
+    RunAsync(window, WorkflowCommand(action, disk, size, serial, {}, unlock), L"Disk workflow: " + action,
              needsPassword ? PasswordLineInput() : nthmem::String{});
 }
 
@@ -2016,10 +2046,11 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
         case ID_NEW_VAULT:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Prepare HPA storage",
-                L"NothingThere will check NTFS shrinkability, shrink the supported partition if needed, take the disk offline, and create a filesystem directly in its final sectors. Existing HPA storage must be erased first. Continue?")) {
-                if (!PromptVaultPassword(window, true)) break;
+                L"The next screen lets you set the password, retry limit, attempt window, and lockout duration. NothingThere will then check NTFS shrinkability, shrink the supported partition if needed, take the disk offline, and create the vault in its reserved sectors. Existing HPA storage must be erased first. Continue?")) {
+                UnlockSettings unlock;
+                if (!PromptVaultPassword(window, true, &unlock)) break;
                 g_guided = {GuidedFlow::CreateDirect, 1, disk, serial, size};
-                RunWorkflow(window, L"Create", disk, size, serial);
+                RunWorkflow(window, L"Create", disk, size, serial, unlock);
             }
             break;
         case ID_VERIFY_VAULT:
@@ -2114,7 +2145,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.8.0", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.8.2", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2612,6 +2643,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     g_direct ? L"Disk list updated — the open HPA session remains locked to its drive" :
                     L"Select a disk from the dropdown, then use Test ATA");
             if (result->exitCode != 0) {
+                const bool unlockLocked = HasOutputLine(result->output, "NTH_UNLOCK_LOCKED");
+                if (result->display == L"Disk workflow: Open" || unlockLocked ||
+                    HasOutputLine(result->output, "NTH_PASSWORD_REJECTED")) ClearVaultPassword();
                 const bool sessionLost = DirectSessionWasLost(*result, output);
                 const bool interruptedWrite = StoreWriteNeedsReopen(*result, output);
                 const bool reconnect = output.find(L"NTH_RECONNECT_REQUIRED") != std::wstring::npos;
@@ -2645,6 +2679,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
                     reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
                     savedText ? (L"Save failed. Your draft is still open.\n\n" + output).c_str() :
+                    unlockLocked ? L"Too many failed attempts. See the console for the unlock time." :
                     L"The operation did not complete successfully. Inspect the output panel before continuing.",
                             L"NothingThere", MB_OK | MB_ICONWARNING);
             } else if (openText) {
@@ -2723,7 +2758,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.8.0",
+        L"NothingThere v0.8.2",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;

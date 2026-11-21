@@ -5,14 +5,21 @@ $ErrorActionPreference = 'Stop'
 $script:policyFile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('bin\nth-policy-' + [guid]::NewGuid() + '.json')))
 New-Item -ItemType Directory -Path (Split-Path -Parent $script:policyFile) -Force | Out-Null
 function Get-HpaPolicyPath { param([string]$Serial) return $script:policyFile }
+function Get-UnlockTime {
+    if ($script:fixtureUnlockTime) { return $script:fixtureUnlockTime }
+    [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+}
 
 function Reset-Fixture {
+    $script:fixtureUnlockTime = 0
     $script:events = [System.Collections.Generic.List[string]]::new()
     $script:native = [UInt64](60GB)
     $script:current = $script:native
     $script:persistentBoundary = $script:native
     $script:persistentWrites = 0
     if (Test-Path -LiteralPath $script:policyFile) { Remove-Item -LiteralPath $script:policyFile -Force }
+    $unlockFile = Get-UnlockPolicyPath 'ATA-FIXTURE'
+    if (Test-Path -LiteralPath $unlockFile) { Remove-Item -LiteralPath $unlockFile -Force }
     $script:disk = [pscustomobject]@{ Number=1; IsBoot=$false; IsSystem=$false; IsReadOnly=$false;
         IsOffline=$false; BusType='USB'; LogicalSectorSize=512; PartitionStyle='MBR'; UniqueId='fixture'; Size=$script:native }
     $script:part = [pscustomobject]@{ PartitionNumber=1; IsBoot=$false; IsSystem=$false; IsActive=$false;
@@ -109,6 +116,11 @@ function Invoke-NthBackend {
     if ($Store -and ($Arguments -contains 'verify' -or $Arguments -contains 'verify-for-close')) {
         $script:events.Add('verify-direct')
         if ($script:failAt -eq 'verify') { throw 'simulated filesystem verification failure' }
+        if ($script:failAt -eq 'password') {
+            $failure = [InvalidOperationException]::new('simulated password rejection')
+            $failure.Data['PasswordRejected'] = $true
+            throw $failure
+        }
     }
     return 'PASS'
 }
@@ -190,6 +202,70 @@ function Expect-Failure([scriptblock]$Action,[string]$Pattern) {
 function Run-Workflow([string]$Action,[UInt64]$Size=512,[bool]$Wait=$false) {
     Invoke-VaultWorkflow $Action 1 $Size 'ATA-FIXTURE' $true $Wait
 }
+
+Reset-Fixture
+Invoke-VaultWorkflow Create 1 512 'ATA-FIXTURE' $true $false '' 2 5
+Run-Workflow 'Close'
+$unlockFile = Get-UnlockPolicyPath 'ATA-FIXTURE'
+$target = Get-SessionTarget 'fixture' $script:native 512
+$script:failAt = 'verify'
+Expect-Failure { Run-Workflow 'Open' } 'simulated filesystem'
+Assert-True ((Read-UnlockPolicy $unlockFile $target).Failures -eq 0) 'Unrelated failures counted as password guesses'
+$script:failAt = ''
+Run-Workflow 'Close' # Restore the initial boundary after the simulated I/O error.
+$script:failAt = 'password'
+Expect-Failure { Run-Workflow 'Open' } 'simulated password'
+Assert-True ((Read-UnlockPolicy $unlockFile $target).Failures -eq 1) 'Password failure was not persisted'
+Assert-True ($script:current -eq $script:native-512MB) 'Wrong password left the original HPA exposed'
+Expect-Failure { Run-Workflow 'Open' } 'Vault unlock is locked until'
+$script:failAt = ''
+$script:events.Clear()
+Expect-Failure { Run-Workflow 'Open' } 'Vault unlock is locked until'
+Assert-True (!$script:events.Contains('verify-direct') -and
+    !($script:events -like 'backend:--restore-native*')) 'A locked attempt reached exposure or verification'
+$expired = Read-UnlockPolicy $unlockFile $target
+$expired.Until = 1
+Write-AtomicJson $unlockFile $expired
+Run-Workflow 'Open'
+$unlocked = Read-UnlockPolicy $unlockFile $target
+Assert-True ($unlocked.Failures -eq 0 -and $unlocked.Until -eq 0) 'Successful unlock after cooldown did not reset the counter'
+Run-Workflow 'Close'
+$script:persistentWrites = 0 # Simulate a power cycle before removing the persistent boundary.
+Run-Workflow 'Destroy'
+Assert-True (!(Test-Path -LiteralPath $unlockFile)) 'Destroy left stale retry settings'
+
+Reset-Fixture
+Invoke-VaultWorkflow Create 1 512 'ATA-FIXTURE' $true $false '' 3 5 10
+Run-Workflow 'Close'
+$baseTime = 1800000000
+$script:failAt = 'password'
+foreach ($minute in @(0,9,10)) {
+    $script:fixtureUnlockTime = $baseTime + $minute * 60
+    Expect-Failure { Run-Workflow 'Open' } 'simulated password'
+}
+$windowPolicy = Read-UnlockPolicy $unlockFile $target
+Assert-True ($windowPolicy.Version -eq 2 -and $windowPolicy.WindowMinutes -eq 10 -and
+    $windowPolicy.Failures -eq 2 -and $windowPolicy.Until -eq 0 -and
+    $windowPolicy.FailedAt[0] -eq ($baseTime + 9 * 60)) 'Attempt exactly at the cutoff should expire'
+$script:fixtureUnlockTime = $baseTime + 11 * 60
+Expect-Failure { Run-Workflow 'Open' } 'Vault unlock is locked until'
+$windowPolicy = Read-UnlockPolicy $unlockFile $target
+Assert-True ($windowPolicy.Until -eq ($baseTime + 16 * 60)) 'Lockout duration must be independent of the attempt window'
+$script:failAt = ''
+$script:fixtureUnlockTime = $baseTime + 15 * 60
+Expect-Failure { Run-Workflow 'Open' } 'Vault unlock is locked until'
+$script:fixtureUnlockTime = $baseTime + 16 * 60
+Run-Workflow 'Open'
+$windowPolicy = Read-UnlockPolicy $unlockFile $target
+Assert-True ($windowPolicy.Failures -eq 0 -and $windowPolicy.Until -eq 0 -and
+    $windowPolicy.FailedAt.Count -eq 0) 'Successful unlock after expiry must clear attempt timestamps'
+
+Reset-Fixture
+Run-Workflow 'Create'
+Run-Workflow 'Close'
+$script:failAt = 'password'
+1..3 | ForEach-Object { Expect-Failure { Run-Workflow 'Open' } 'simulated password' }
+Assert-True (!(Test-Path -LiteralPath $unlockFile)) 'Blank settings created a lockout policy'
 
 Reset-Fixture
 Run-Workflow 'Plan'

@@ -1,4 +1,4 @@
-# NothingThere v0.8.0
+# NothingThere v0.8.2
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,13 +12,13 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.8.0.exe
+.\NothingThereApp-v0.8.2.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.8.0.exe`: graphical interface.
+- `NothingThereApp-v0.8.2.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
@@ -86,7 +86,11 @@ leaves their normal area unformatted.
    in the reserved final sectors. An existing filesystem is protected against
    accidental reinitialisation.
    Enter and confirm a strong password of at least 12 printable ASCII characters
-   when prompted. This creates an
+   in **Create vault password and retry settings**. The **Optional password
+   lockout** section has **Max failed attempts**, **Count failures within
+   the last (minutes)**, and **Lockout duration (minutes)**. Leave **Max
+   failed attempts** blank for unlimited retries.
+   Continue to create an
    encrypted NTHFS3 vault; the password is not stored on disk and cannot be reset.
 4. Manage files in the open editing session. Source and export files should be
    on another accessible volume because the selected disk's NTFS volume is offline.
@@ -176,7 +180,20 @@ Dropping into the current parent leaves the item in place.
 
 ## Encryption and password behaviour
 
-New physical HPA vaults created by v0.8.0 use NTHFS3. Every file is encrypted
+At vault creation, leave **Max failed attempts** blank for unlimited retries, or
+enter 1–999 attempts and an attempt window and lockout duration of 1–10,080
+minutes each. For example, 3 attempts within the last 10 minutes can trigger a
+5-minute lockout. Failures age out individually. A successful unlock resets the
+count, and expiry gives the user a fresh set of attempts. The console shows the
+unlock time during a cooldown. Existing policies keep their original cumulative
+behavior, and existing vaults without a saved policy keep unlimited retries.
+
+The policy and cooldown are stored in a local `hpa-state-*-unlock.json` receipt
+next to the app, so they survive restarts of the same installation. This is an
+app-level control. Other installations and tools with raw disk access can bypass
+it, and the setting does not limit offline guesses against a copy of the vault.
+
+New physical HPA vaults created by v0.8.2 use NTHFS3. Every file is encrypted
 independently with AES-256-GCM. A 256-bit key is derived from the password and a
 random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
 file has a random 96-bit nonce and a 128-bit authentication tag. Files are
@@ -209,7 +226,7 @@ payload. This conclusion assumes a strong password, correct implementation and n
 plaintext copy elsewhere; password guessing, live-memory capture or an implementation
 flaw remain distinct attack paths.
 
-Existing NTHFS1 v1/v2 vaults are unencrypted. v0.8.0 refuses to treat one as an
+Existing NTHFS1 v1/v2 vaults are unencrypted. v0.8.2 refuses to treat one as an
 encrypted vault; export any required data, erase/reclaim that old vault, and
 create a new password-protected vault. Merely opening an old vault does not
 encrypt it. **Close & conceal HPA** can verify and conceal an already-open legacy

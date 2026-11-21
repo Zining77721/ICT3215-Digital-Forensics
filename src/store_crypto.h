@@ -64,7 +64,7 @@ inline bool DeriveKey(const nthmem::Bytes& password,
 inline bool AesGcm(const Key& key, const Nonce& nonce,
                    const std::uint8_t* associated, std::size_t associatedBytes,
                    const std::uint8_t* input, std::size_t inputBytes,
-                   nthmem::Bytes& output, Tag& tag, bool encrypt) {
+                   nthmem::Bytes& output, Tag& tag, bool encrypt, bool* tagMismatch = nullptr) {
     if (associatedBytes > kMaxUlong || inputBytes > kMaxUlong) return false;
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_KEY_HANDLE keyHandle = nullptr;
@@ -100,6 +100,7 @@ inline bool AesGcm(const Key& key, const Nonce& nonce,
             &completed, 0);
     BCryptDestroyKey(keyHandle);
     BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (tagMismatch) *tagMismatch = static_cast<ULONG>(status) == 0xC000A002u; // STATUS_AUTH_TAG_MISMATCH
     if (status < 0 || completed != inputBytes) {
         Wipe(output);
         output.clear();
@@ -120,10 +121,10 @@ inline bool Encrypt(const Key& key, const Nonce& nonce,
 inline bool Decrypt(const Key& key, const Nonce& nonce,
                     const nthmem::Bytes& cipher,
                     const nthmem::Bytes& associated,
-                    const Tag& expectedTag, nthmem::Bytes& plain) {
+                    const Tag& expectedTag, nthmem::Bytes& plain, bool* tagMismatch = nullptr) {
     auto tag = expectedTag;
     const bool result = AesGcm(key, nonce, associated.data(), associated.size(),
-        cipher.data(), cipher.size(), plain, tag, false);
+        cipher.data(), cipher.size(), plain, tag, false, tagMismatch);
     Wipe(tag);
     return result;
 }
