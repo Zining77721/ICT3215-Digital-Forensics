@@ -101,7 +101,19 @@ struct Node {
     std::vector<Extent> extents;
     nthcrypto::Nonce nonce{};
     nthcrypto::Tag tag{};
+    bool tripwire{};
+    unsigned tripwireMinutes{};
 };
+
+constexpr std::uint32_t kDirectoryEntry = 1;
+constexpr std::uint32_t kTripwireEntry = 2;
+constexpr unsigned kMaxTripwireMinutes = 10080;
+constexpr int kTripwireLockExitCode = 72;
+
+void ReportTripwireAccess(const Node& node, const std::string& path, const char* operation) {
+    if (node.tripwire)
+        std::cout << "NTH_TRIPWIRE_OPEN operation=" << operation << " path=" << path << '\n';
+}
 
 constexpr std::size_t kInlineSnapshotBytes = sizeof(Superblock::reserved) - sizeof(SnapshotRoot);
 constexpr std::size_t kEncryptedInlineSnapshotBytes =
@@ -179,7 +191,7 @@ public:
         if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
     }
 
-    bool Open(const std::string& path, bool create, std::uint64_t bytes = 0) {
+    bool Open(const std::string& path, bool create, std::uint64_t bytes = 0, bool readOnly = false) {
 #ifdef NTH_STORE_TESTING
         // File-backed region harness, compiled only into the test executable.
         if (g_testRegion) {
@@ -214,7 +226,7 @@ public:
             }
             return true;
         }
-        handle_ = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        handle_ = CreateFileA(path.c_str(), readOnly ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ, nullptr,
                               create ? CREATE_NEW : OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -246,6 +258,7 @@ public:
     }
 
     std::uint64_t SectorCount() const { return sectors_; }
+    bool IsPhysical() const { return physical_; }
 
     bool Read(std::uint64_t sector, std::uint8_t* buffer, std::uint32_t count = 1) {
         return Transfer(sector, buffer, count, false);
@@ -401,8 +414,8 @@ public:
         return true;
     }
 
-    bool Open(const std::string& imagePath) {
-        if (!image_.Open(imagePath, false)) return false;
+    bool Open(const std::string& imagePath, bool readOnly = false) {
+        if (!image_.Open(imagePath, false, 0, readOnly)) return false;
         std::array<std::uint8_t, kSectorSize> first{}, second{};
         if (!image_.Read(0, first.data()) || !image_.Read(1, second.data())) return false;
         const auto one = DecodeSuperblock(first);
@@ -471,7 +484,50 @@ public:
         return PutMany({{source, rawPath}});
     }
 
-    bool PutMany(const std::vector<std::pair<std::string, std::string>>& files) {
+    bool PutTripwire(const std::string& source, const std::string& rawPath, unsigned minutes = 0) {
+        if (minutes > kMaxTripwireMinutes || image_.IsPhysical() != (minutes > 0) ||
+            (minutes > 0 && !encrypted_)) {
+            std::cerr << "Timed tripwires require an encrypted physical vault. Image tripwires use simulation.\n";
+            return false;
+        }
+        return PutMany({{source, rawPath}}, true, minutes);
+    }
+
+    unsigned TripwireMinutes(const std::string& rawPath) const {
+        const auto path = NormalizePath(rawPath);
+        if (!image_.IsPhysical() || !path) return 0;
+        const auto found = nodes_.find(*path);
+        return found == nodes_.end() ? 0 : found->second.tripwireMinutes;
+    }
+
+    unsigned ExportTripwireMinutes() const {
+        if (!image_.IsPhysical()) return 0;
+        unsigned minutes = 0;
+        for (const auto& entry : nodes_) minutes = std::max(minutes, entry.second.tripwireMinutes);
+        return minutes;
+    }
+
+    bool SimulateTripwire(const std::string& rawPath) {
+        const auto path = NormalizePath(rawPath);
+        if (!path) return BadPath();
+        const auto found = nodes_.find(*path);
+        if (image_.IsPhysical() || found == nodes_.end() || !found->second.tripwire) {
+            std::cerr << "Select a tripwire file in a disposable NothingThere image.\n";
+            return false;
+        }
+        nthmem::Bytes bait;
+        if (!ReadNodeData(found->second, bait, true)) return false;
+        ReportTripwireAccess(found->second, *path, "simulate");
+        // The region represents a disposable HPA in RAM. Its bytes are never written to the image.
+        nthmem::Bytes simulatedRegion(1024 * 1024, 0xa5);
+        nthcrypto::Wipe(simulatedRegion);
+        if (std::any_of(simulatedRegion.begin(), simulatedRegion.end(), [](auto byte) { return byte != 0; })) return false;
+        std::cout << "SIMULATION PASS - all 1048576 bytes of the simulated HPA are zero. The source image was opened read-only.\n";
+        return true;
+    }
+
+    bool PutMany(const std::vector<std::pair<std::string, std::string>>& files, bool createTripwire = false,
+                 unsigned tripwireMinutes = 0) {
         if (files.empty() || writeFailed_) return false;
         struct PendingPut {
             std::string path;
@@ -487,6 +543,10 @@ public:
             const auto path = NormalizePath(file.second);
             if (!path) return BadPath();
             if (!DirectoryExists(ParentPath(*path))) return false;
+            if (createTripwire && nodes_.count(*path)) {
+                std::cerr << "Tripwire destination already exists. Choose a new path.\n";
+                return false;
+            }
             if (!destinations.insert(*path).second || (nodes_.count(*path) && nodes_[*path].directory)) {
                 std::cerr << "Duplicate destination or a directory exists at the file path. No files imported.\n";
                 return false;
@@ -529,6 +589,10 @@ public:
         for (auto& item : pending) {
             updated[item.path] = Node{false, 0, static_cast<std::uint64_t>(item.size),
                                      Crc32(item.data.data(), item.size), Now(), {}};
+            const auto original = nodes_.find(item.path);
+            updated[item.path].tripwire = createTripwire || (original != nodes_.end() && original->second.tripwire);
+            updated[item.path].tripwireMinutes = createTripwire ? tripwireMinutes :
+                original == nodes_.end() ? 0 : original->second.tripwireMinutes;
             if (super_.version == kEncryptedVersion &&
                 !EncryptFileData(updated[item.path], item.data)) {
                 std::cerr << "Could not encrypt imported file. No files imported.\n";
@@ -553,6 +617,7 @@ public:
         }
         nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
+        ReportTripwireAccess(found->second, *path, "export");
         std::ofstream stream;
         stream.rdbuf()->pubsetbuf(nullptr, 0);
         stream.open(output, std::ios::binary | std::ios::trunc);
@@ -619,6 +684,7 @@ public:
         }
         nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
+        ReportTripwireAccess(found->second, *path, forEditor ? "edit" : "preview");
         if (std::find(data.begin(), data.end(), static_cast<std::uint8_t>(0)) !=
             data.end()) {
             std::cerr << "The selected file contains NUL bytes and is not treated as text. "
@@ -658,6 +724,8 @@ public:
         if (!ReadNodeData(found->second, original, true)) return false;
         auto updated = nodes_;
         updated[*path] = Node{false, 0, data.size(), Crc32(data.data(), data.size()), Now(), {}};
+        updated[*path].tripwire = found->second.tripwire;
+        updated[*path].tripwireMinutes = found->second.tripwireMinutes;
         auto stored = data;
         if (super_.version == kEncryptedVersion && !EncryptFileData(updated[*path], stored)) {
             std::cerr << "Could not encrypt the edited file.\n";
@@ -874,7 +942,9 @@ private:
         Pack(bytes, static_cast<std::uint64_t>(nodes.size()));
         for (const auto& entry : nodes) {
             const auto& node = entry.second;
-            Pack(bytes, static_cast<std::uint32_t>(node.directory));
+            const std::uint32_t flags = node.directory ? kDirectoryEntry :
+                node.tripwire ? kTripwireEntry | (node.tripwireMinutes << 2) : 0;
+            Pack(bytes, flags);
             Pack(bytes, static_cast<std::uint32_t>(entry.first.size()));
             Pack(bytes, node.dataSize); Pack(bytes, node.timestamp); Pack(bytes, node.dataCrc32);
             Pack(bytes, static_cast<std::uint32_t>(node.extents.size()));
@@ -956,15 +1026,19 @@ private:
         if (!Unpack(bytes, position, count) || count > bytes.size() / 32) return false;
         for (std::uint64_t index = 0; index < count; ++index) {
             Node node{};
-            std::uint32_t directory{}, pathSize{}, extents{};
-            if (!Unpack(bytes, position, directory) || directory > 1 || !Unpack(bytes, position, pathSize) ||
+            std::uint32_t flags{}, pathSize{}, extents{};
+            if (!Unpack(bytes, position, flags) || !Unpack(bytes, position, pathSize) ||
                 !Unpack(bytes, position, node.dataSize) || !Unpack(bytes, position, node.timestamp) ||
                 !Unpack(bytes, position, node.dataCrc32) || !Unpack(bytes, position, extents) ||
                 pathSize < 2 || pathSize > kSectorSize - sizeof(RecordHeader) || pathSize > bytes.size() - position) return false;
             std::string path(reinterpret_cast<const char*>(bytes.data() + position), pathSize);
             position += pathSize;
             if (extents > (bytes.size() - position) / 16) return false;
-            node.directory = directory != 0;
+            node.directory = flags == kDirectoryEntry;
+            node.tripwire = (flags & 3) == kTripwireEntry;
+            node.tripwireMinutes = flags >> 2;
+            if ((!node.tripwire && flags > kDirectoryEntry) || node.tripwireMinutes > kMaxTripwireMinutes ||
+                (node.tripwireMinutes && super_.version != kEncryptedVersion)) return false;
             for (std::uint32_t extent = 0; extent < extents; ++extent) {
                 Extent range{};
                 if (!Unpack(bytes, position, range.start) || !Unpack(bytes, position, range.count)) return false;
@@ -1314,12 +1388,15 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere encrypted filesystem v0.8.2\n\n"
+    std::cout << "NothingThere encrypted filesystem v0.8.4\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
+              << "Timed tripwire command: create-lock-tripwire SOURCE_FILE /STORE/PATH MINUTES\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
               << "  " << executable << " mkdir IMAGE /PATH\n"
               << "  " << executable << " put IMAGE SOURCE_FILE /STORE/PATH\n"
+              << "  " << executable << " create-tripwire IMAGE SOURCE_FILE /STORE/PATH\n"
+              << "  " << executable << " simulate-tripwire IMAGE /STORE/PATH\n"
               << "  " << executable << " put-many IMAGE SOURCE_FILE /STORE/PATH [SOURCE_FILE /STORE/PATH ...]\n"
               << "  " << executable << " get IMAGE /STORE/PATH OUTPUT_FILE\n"
               << "  " << executable << " show IMAGE /STORE/PATH\n"
@@ -1425,6 +1502,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string command = argv[1];
+    const bool simulateTripwire = command == "simulate-tripwire";
+    if (command == "create-tripwire" || simulateTripwire) {
+        const std::string path = argv[2];
+        constexpr DWORD invalidAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT;
+        const DWORD attributes = GetFileAttributesA(path.c_str());
+        if (argc != (simulateTripwire ? 4 : 5) || g_physicalTarget || path.rfind(R"(\\.\)", 0) == 0 ||
+            path.rfind(R"(\\?\)", 0) == 0 || attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & invalidAttributes)) {
+            std::cerr << "Tripwire commands require an existing disposable NothingThere image file.\n";
+            return 1;
+        }
+    }
     // Read the whole draft before opening the target or emitting ATA diagnostics.
     // A short pipe write must never publish a truncated edit.
     nthmem::Bytes draft;
@@ -1454,11 +1543,32 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!store.Open(argv[2])) return 2;
+    if (!store.Open(argv[2], simulateTripwire)) return 2;
+    if (simulateTripwire) return store.SimulateTripwire(argv[3]) ? 0 : 3;
+    unsigned lockMinutes = 0;
+    if (command == "export-stream" && argc == 3) lockMinutes = store.ExportTripwireMinutes();
+    if (((command == "show" || command == "edit-text") && argc == 4) ||
+        (command == "get" && argc == 5)) lockMinutes = store.TripwireMinutes(argv[3]);
+    if (lockMinutes) {
+        std::cerr << "NTH_TRIPWIRE_LOCK " << lockMinutes << '\n';
+        return kTripwireLockExitCode;
+    }
     if (command == "export-stream" && argc == 3)
         return store.ExportStream(GetStdHandle(STD_OUTPUT_HANDLE)) ? 0 : 3;
     if (command == "mkdir" && argc == 4) return store.Mkdir(argv[3]) ? 0 : 3;
     if (command == "put" && argc == 5) return store.Put(argv[3], argv[4]) ? 0 : 3;
+    if (command == "create-tripwire" && argc == 5) {
+        if (!store.PutTripwire(argv[3], argv[4])) return 3;
+        std::cout << "Tripwire created.\n";
+        return 0;
+    }
+    if (command == "create-lock-tripwire" && argc == 6 && g_physicalTarget) {
+        const std::string duration = argv[5];
+        if (duration.empty() || duration.size() > 5 || duration.find_first_not_of("0123456789") != std::string::npos) return 1;
+        const auto minutes = std::stoul(duration);
+        if (!minutes || minutes > kMaxTripwireMinutes) return 1;
+        return store.PutTripwire(argv[3], argv[4], static_cast<unsigned>(minutes)) ? 0 : 3;
+    }
     if (command == "put-many" && argc >= 5 && (argc - 3) % 2 == 0) {
         std::vector<std::pair<std::string, std::string>> files;
         for (int i = 3; i < argc; i += 2) files.emplace_back(argv[i], argv[i + 1]);

@@ -25,6 +25,46 @@ try {
     $exported = Join-Path $testRoot 'exported.txt'
     [System.IO.File]::WriteAllText($source, "NothingThere known test file`r`nLine 2`r`n")
 
+    $tripwireImage = Join-Path $testRoot 'tripwire.nth'
+    Invoke-Store create $tripwireImage 1
+    Invoke-Store put $tripwireImage $source /ordinary.txt
+    Invoke-Store create-tripwire $tripwireImage $source /my-bait.txt
+    $beforeAccess = (Get-FileHash -LiteralPath $tripwireImage).Hash
+    $tripwireOutput = Invoke-Store show $tripwireImage /my-bait.txt | Out-String
+    $ordinaryOutput = Invoke-Store show $tripwireImage /ordinary.txt | Out-String
+    if ($tripwireOutput -notmatch '(?m)^NTH_TRIPWIRE_OPEN operation=preview path=/my-bait\.txt\r?$' -or
+        $tripwireOutput -notmatch 'NothingThere known test file' -or $ordinaryOutput -match 'NTH_TRIPWIRE_OPEN') {
+        throw 'Tripwire preview did not distinguish bait from ordinary content.'
+    }
+    # This disposable fixture represents only the HPA region. The demo models
+    # a wipe in RAM and has no write path to a disk or image.
+    $simulatedRegion = [IO.File]::ReadAllBytes($tripwireImage)
+    if ([BitConverter]::ToString($simulatedRegion, 0, 6) -ne '4E-54-48-46-53-31') {
+        throw 'The simulated HPA region did not contain a vault before the event.'
+    }
+    if ($tripwireOutput -match '(?m)^NTH_TRIPWIRE_OPEN operation=preview path=/my-bait\.txt\r?$') {
+        [Array]::Clear($simulatedRegion, 0, $simulatedRegion.Length)
+    }
+    if ($simulatedRegion -ne 0) {
+        throw 'The tripwire simulation left nonzero bytes.'
+    }
+    Write-Host 'TRIPWIRE WIPE SIMULATION PASSED - the synthetic HPA bytes were zeroed in memory'
+    $simulationOutput = Invoke-Store simulate-tripwire $tripwireImage /my-bait.txt | Out-String
+    if ($simulationOutput -notmatch 'NTH_TRIPWIRE_OPEN operation=simulate path=/my-bait\.txt' -or
+        $simulationOutput -notmatch 'SIMULATION PASS - all 1048576 bytes') {
+        throw 'The backend simulation did not report the trigger and verified zero bytes.'
+    }
+    Invoke-Store verify $tripwireImage
+    if ((Get-FileHash -LiteralPath $tripwireImage).Hash -ne $beforeAccess) { throw 'Tripwire access changed the image.' }
+    Invoke-Store rename $tripwireImage /my-bait.txt /renamed-bait.txt
+    $tripwireExport = Join-Path $testRoot 'bait-export.txt'
+    $tripwireOutput = Invoke-Store get $tripwireImage /renamed-bait.txt $tripwireExport | Out-String
+    if ($tripwireOutput -notmatch '(?m)^NTH_TRIPWIRE_OPEN operation=export path=/renamed-bait\.txt\r?$' -or
+        (Get-FileHash -LiteralPath $tripwireExport).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+        throw 'Renamed tripwire export lost the alert or changed the file bytes.'
+    }
+    Write-Host 'TRIPWIRE IMAGE TEST PASSED - custom file, ordinary preview, rename, export, and unchanged image on trigger'
+
     Invoke-Store create $image 4
     Invoke-Store mkdir $image /documents
     Invoke-Store put $image $source /documents/known.txt

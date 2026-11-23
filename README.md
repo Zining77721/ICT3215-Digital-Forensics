@@ -1,4 +1,4 @@
-# NothingThere v0.8.2
+# NothingThere v0.8.4
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,13 +12,13 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.8.2.exe
+.\NothingThereApp-v0.8.4.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.8.2.exe`: graphical interface.
+- `NothingThereApp-v0.8.4.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
@@ -435,6 +435,52 @@ nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL delete /documen
 The backend also supports file-backed images for software testing. Run it without
 arguments to inspect its command syntax. Use the GUI's **Destroy & reclaim** for
 coordinated erasure, permanent capacity restoration and NTFS extension.
+
+### Timed tripwire files
+
+With an encrypted HPA vault open, click **Create tripwire file** beside **Import
+file**. Choose a source file with a new filename and set a lockout duration
+from 1 to 10,080 minutes. Opening or exporting the bait through NothingThere
+closes and conceals the vault and starts the timer. A private 7z export that would
+include bait triggers the lock as well. Ordinary file listing and verification
+leave the timer alone.
+
+The cooldown survives app restarts and applies to NothingThere on this
+installation. It is independent of the failed-password retry policy. The
+trigger leaves the bait and other vault files intact. Third-party tools do not
+enforce this cooldown, and older NothingThere builds cannot interpret the new
+tripwire entry in a vault snapshot. Use v0.8.4 or later with timed bait files.
+
+### Tripwire files in disposable images
+
+With no HPA vault open, **Create tripwire file** opens the image demo. Pick a disposable NothingThere vault
+image, a local bait source file, and a new path inside the vault. Click **Create
+bait**. Reopen the demo, select the same image and path, and click **Run
+simulation**. Enter the image password if encrypted or leave it blank for a
+legacy unencrypted image. The console reports the trigger and confirms that the
+in-memory test region was zeroed. The simulation opens the image read-only.
+
+The same operations are available on the command line:
+
+```powershell
+.\nothingthere-store.exe create-tripwire .\demo.nth .\bait.txt /my-bait.txt
+.\nothingthere-store.exe show .\demo.nth /my-bait.txt
+.\nothingthere-store.exe simulate-tripwire .\demo.nth /my-bait.txt
+```
+
+A verified preview, editor read or individual export emits `NTH_TRIPWIRE_OPEN`
+with the operation and vault path. Opening the bait leaves the image intact.
+The marker follows the file through renames and edits. Redirect the command
+output if you want a log for the demo. Copying raw sectors, using another reader
+or opening a previously exported copy does not generate an event.
+
+For an encrypted image, use the normal password-input mode. Images containing
+tripwire entries should be used with the updated backend because older builds
+do not recognize the entry flag.
+
+Run `./tests/test_store.ps1` for the wipe simulation. The test creates its own
+disposable image, opens the bait, zeros an in-memory copy of its HPA bytes, and
+checks that the on-disk image hash is unchanged.
 
 ## Limits and verification
 

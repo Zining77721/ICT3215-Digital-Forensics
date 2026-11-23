@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cwctype>
 #include <fstream>
@@ -65,6 +66,7 @@ enum ControlId {
     ID_PREVIEW_TEXT,
     ID_TABS,
     ID_EXPORT_ZIP,
+    ID_CREATE_TRIPWIRE,
 };
 
 enum class GuidedFlow {
@@ -188,12 +190,16 @@ nthmem::String Utf8Secret(std::wstring_view value) {
     return result;
 }
 
-nthmem::String PasswordFramedInput(std::string_view payload = {}) {
-    if (g_vaultPassword.empty()) return {};
-    nthmem::String input = "NTHPASS1 " + std::to_string(g_vaultPassword.size()) + "\n";
-    input.append(reinterpret_cast<const char*>(g_vaultPassword.data()), g_vaultPassword.size());
+nthmem::String FramePassword(const nthmem::Bytes& password, std::string_view payload = {}) {
+    if (password.empty()) return {};
+    nthmem::String input = "NTHPASS1 " + std::to_string(password.size()) + "\n";
+    input.append(reinterpret_cast<const char*>(password.data()), password.size());
     input += payload;
     return input;
+}
+
+nthmem::String PasswordFramedInput(std::string_view payload = {}) {
+    return FramePassword(g_vaultPassword, payload);
 }
 
 nthmem::String PasswordLineInput() {
@@ -651,7 +657,8 @@ struct UnlockSettings {
 
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
-                             const std::wstring& resumeTarget = {}, UnlockSettings unlock = {});
+                             const std::wstring& resumeTarget = {}, UnlockSettings unlock = {},
+                             unsigned tripwireMinutes = 0, const std::wstring& tripwireTarget = {});
 
 void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& display, std::string_view input = {},
@@ -1163,6 +1170,84 @@ bool PromptVaultPassword(HWND window, bool creating, UnlockSettings* unlock = nu
     return !g_vaultPassword.empty() || g_legacyNoPassword;
 }
 
+struct TripwireDemo {
+    std::wstring image, source, vaultPath;
+};
+
+INT_PTR CALLBACK TripwireDemoProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetDlgItemTextW(dialog, IDC_TRIPWIRE_PATH, L"/my-bait.txt");
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const int id = LOWORD(wParam);
+    if (id == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (id == IDC_TRIPWIRE_BROWSE_IMAGE || id == IDC_TRIPWIRE_BROWSE_SOURCE) {
+        const bool image = id == IDC_TRIPWIRE_BROWSE_IMAGE;
+        const auto file = image ? ChooseFile(dialog, false, L"Choose a disposable vault image",
+            L"NothingThere images (*.nth;*.img)\0*.nth;*.img\0All files\0*.*\0") : ChooseImportFile(dialog);
+        if (file) SetDlgItemTextW(dialog, image ? IDC_TRIPWIRE_IMAGE : IDC_TRIPWIRE_SOURCE, file->c_str());
+        return TRUE;
+    }
+    if (id != IDOK && id != IDC_TRIPWIRE_SIMULATE) return FALSE;
+    auto& demo = *reinterpret_cast<TripwireDemo*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    demo.image = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_IMAGE));
+    demo.source = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_SOURCE));
+    demo.vaultPath = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_PATH));
+    if (demo.image.empty() || demo.vaultPath.empty() || (id == IDOK && demo.source.empty())) {
+        MessageBoxW(dialog, L"Choose a vault image and enter the bait's path. For Create bait, also choose a source file.",
+            L"Tripwire image demo", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    EndDialog(dialog, id);
+    return TRUE;
+}
+
+void RunTripwireDemo(HWND window) {
+    TripwireDemo demo;
+    const auto choice = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DEMO), window,
+        TripwireDemoProcedure, reinterpret_cast<LPARAM>(&demo));
+    if (choice != IDOK && choice != IDC_TRIPWIRE_SIMULATE) return;
+    PasswordDialogState password{};
+    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(false)), window,
+        PasswordDialogProcedure, reinterpret_cast<LPARAM>(&password)) != IDOK) return;
+    std::vector<std::wstring> args;
+    if (!password.password.empty()) args.push_back(L"--password-stdin");
+    const bool creating = choice == IDOK;
+    args.push_back(creating ? L"create-tripwire" : L"simulate-tripwire");
+    args.push_back(demo.image);
+    if (creating) args.push_back(demo.source);
+    args.push_back(demo.vaultPath);
+    RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), args),
+        creating ? L"Create bait file in image" : L"Simulate tripwire on image", FramePassword(password.password));
+}
+
+INT_PTR CALLBACK TripwireDurationProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        nthgui::AttachNumericEdit(GetDlgItem(dialog, IDC_TRIPWIRE_DURATION));
+        SetFocus(GetDlgItem(dialog, IDC_TRIPWIRE_DURATION));
+        return FALSE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog, 0); return TRUE; }
+    if (LOWORD(wParam) != IDOK) return FALSE;
+    BOOL valid{};
+    const UINT minutes = GetDlgItemInt(dialog, IDC_TRIPWIRE_DURATION, &valid, FALSE);
+    if (!valid || minutes < 1 || minutes > 10080) {
+        MessageBoxW(dialog, L"Enter a lockout duration from 1 to 10,080 minutes.",
+            L"Create tripwire file", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    *reinterpret_cast<unsigned*>(GetWindowLongPtrW(dialog, DWLP_USER)) = minutes;
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
 void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
                  const std::wstring& display, std::string_view input = {}) {
     const auto executable = ToolPath(L"nothingthere.exe");
@@ -1187,13 +1272,14 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
     actual.insert(actual.end(), arguments.begin(), arguments.end());
     const auto& operation = arguments.front();
     const bool changesContents = operation == L"mkdir" || operation == L"put" || operation == L"put-many" ||
-        operation == L"rename" || operation == L"delete" || operation == L"save-text";
+        operation == L"rename" || operation == L"delete" || operation == L"save-text" || operation == L"create-lock-tripwire";
     const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
     const nthmem::String framed = g_legacyNoPassword ? nthmem::String(input) : PasswordFramedInput(input);
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
              display, framed, parseVaultList, changesContents, true,
              editorOperation ? arguments.at(1) :
-                 (operation == L"rename" || operation == L"put") && arguments.size() == 3 ? arguments[2] : L"",
+                 operation == L"create-lock-tripwire" ||
+                 ((operation == L"rename" || operation == L"put") && arguments.size() == 3) ? arguments[2] : L"",
              false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
 }
 
@@ -1823,7 +1909,8 @@ std::wstring OfflineCommand(const std::wstring& disk) {
 
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
-                             const std::wstring& resumeTarget, UnlockSettings unlock) {
+                             const std::wstring& resumeTarget, UnlockSettings unlock,
+                             unsigned tripwireMinutes, const std::wstring& tripwireTarget) {
     // Process-scoped policy permits our locally built script without altering machine policy.
     std::vector<std::wstring> args{L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"RemoteSigned", L"-File",
         ToolPath(L"disk_workflow.ps1"), L"-Action", action, L"-DiskNumber", disk,
@@ -1842,6 +1929,10 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
                                  L"-AttemptWindowMinutes", std::to_wstring(unlock.attemptWindowMinutes),
                                  L"-LockoutMinutes", std::to_wstring(unlock.lockoutMinutes)});
     }
+    if (tripwireMinutes) {
+        args.insert(args.end(), {L"-TripwireMinutes", std::to_wstring(tripwireMinutes),
+                                 L"-TripwireTarget", tripwireTarget});
+    }
     return BuildCommand(L"powershell.exe", args);
 }
 
@@ -1854,6 +1945,43 @@ void RunWorkflow(HWND window, const std::wstring& action, const std::wstring& di
 
 void ResetGuided() {
     g_guided = {};
+}
+
+unsigned TripwireTriggerMinutes(const TaskResult& result) {
+    if (!result.directSource || result.exitCode != 72) return 0;
+    auto output = result.output.view();
+    constexpr std::string_view marker = "NTH_TRIPWIRE_LOCK ";
+    while (!output.empty()) {
+        const auto end = output.find('\n');
+        auto line = output.substr(0, end);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.substr(0, marker.size()) == marker) {
+            line.remove_prefix(marker.size());
+            unsigned minutes{};
+            const auto parsed = std::from_chars(line.data(), line.data() + line.size(), minutes);
+            if (parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && minutes <= 10080)
+                return minutes;
+        }
+        if (end == std::string_view::npos) break;
+        output.remove_prefix(end + 1);
+    }
+    return 0;
+}
+
+void BeginTripwireClose(HWND window, unsigned minutes) {
+    const auto message = L"Tripwire triggered. Closing the HPA and applying a " + std::to_wstring(minutes) + L"-minute lockout.";
+    AppendLog(L"\r\n" + message + L"\r\n");
+    WriteAuditLog(message + L"\r\n");
+    g_guided = {GuidedFlow::SaveAndHide, 1, g_directDisk, g_directSerial, g_directSize};
+    const auto command = WorkflowCommand(L"Close", g_directDisk, g_directSize, g_directSerial,
+        {}, {}, minutes, g_sessionTarget);
+    SetBusy(false, message.c_str());
+    RunAsync(window, command, L"Disk workflow: Close", PasswordLineInput());
+    g_closePending = true;
+    SetDirectMode(false);
+    ClearVaultUi();
+    ClearVaultPassword();
+    SetText(g_status, message.c_str());
 }
 
 void ContinueGuided(HWND window) {
@@ -2134,6 +2262,29 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             g_guided = {GuidedFlow::SaveAndHide, 1, g_directDisk, g_directSerial, g_directSize};
             RunWorkflow(window, L"Close", g_directDisk, g_directSize, g_directSerial);
             break;
+        case ID_CREATE_TRIPWIRE: {
+            if (!g_direct) { RunTripwireDemo(window); break; }
+            if (!CanRenameInline()) break;
+            if (g_legacyNoPassword) {
+                MessageBoxW(window, L"Timed tripwires require an encrypted HPA vault.", L"Create tripwire file", MB_OK);
+                break;
+            }
+            const auto source = pickImportFile(window);
+            if (!source) break;
+            std::wstring error;
+            const auto plan = PrepareVaultFileImport(*source, SelectedVaultDirectory(), error);
+            if (!plan || plan->replacesFile) {
+                SetText(g_status, plan ? L"Choose a filename that is not already in the vault." : error);
+                MessageBeep(MB_ICONWARNING);
+                break;
+            }
+            unsigned duration{};
+            const auto result = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DURATION), window,
+                TripwireDurationProcedure, reinterpret_cast<LPARAM>(&duration));
+            if (result == IDOK && duration) runStore(window, {L"create-lock-tripwire", *source, plan->destination,
+                std::to_wstring(duration)}, L"Create tripwire file", false);
+            break;
+        }
         case ID_HELP:
             MessageBoxW(window,
                 L"1. Detect disks, select a drive, run Test ATA and choose a size.\n"
@@ -2145,7 +2296,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
                 L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
                 L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.8.2", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere v0.8.4", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -2253,8 +2404,9 @@ void LayoutTaskInterface(HWND window) {
     place(g_vaultList, 25, 82, 650 + dx, 238 + tabDelta);
     const int buttonHeight = 52 + std::min(0, tabDelta) / 4;
     const int rowStep = buttonHeight + 10;
-    place(GetDlgItem(vault, ID_MKDIR), 695 + dx, 82, 211, buttonHeight);
-    place(GetDlgItem(vault, ID_IMPORT), 916 + dx, 82, 211, buttonHeight);
+    place(GetDlgItem(vault, ID_MKDIR), 695 + dx, 82, 122, buttonHeight);
+    place(GetDlgItem(vault, ID_IMPORT), 827 + dx, 82, 122, buttonHeight);
+    place(GetDlgItem(vault, ID_CREATE_TRIPWIRE), 959 + dx, 82, 168, buttonHeight);
     place(GetDlgItem(vault, ID_RENAME), 695 + dx, 82 + rowStep, 211, buttonHeight);
     place(GetDlgItem(vault, ID_DELETE), 916 + dx, 82 + rowStep, 211, buttonHeight);
     place(GetDlgItem(vault, ID_PREVIEW_TEXT), 695 + dx, 82 + 2 * rowStep, 432, buttonHeight);
@@ -2392,7 +2544,9 @@ void CreateTaskInterface(HWND window) {
     constexpr int actionButtonHeight = 52;
     constexpr int actionRowStep = 62; // Four 52-pixel rows and three 10-pixel gaps fill the 238-pixel list.
     HWND createFolder = AddButton(vault, L"Create folder", 695, firstActionRow, 211, ID_MKDIR, false, actionButtonHeight);
-    HWND import = AddButton(vault, L"Import file", 916, firstActionRow, 211, ID_IMPORT, false, actionButtonHeight);
+    HWND import = AddButton(vault, L"Import file", 827, firstActionRow, 122, ID_IMPORT, false, actionButtonHeight);
+    HWND tripwire = AddButton(vault, L"Create tripwire file", 959, firstActionRow, 168, ID_CREATE_TRIPWIRE, false, actionButtonHeight);
+    AddTip(tripwire, L"With an encrypted HPA open, create bait that closes the vault and starts a timed app lock. Otherwise, open the image demo.");
     AddTip(createFolder, L"Creates New Folder (or a numbered name) in the selected folder or selected file's parent; no selection uses the root.");
     AddTip(import, L"Choose a file to import into the selected folder or selected file's parent; no selection uses the root. Existing files require replacement confirmation.");
     HWND rename = AddButton(vault, L"Rename", 695, firstActionRow + actionRowStep, 211, ID_RENAME, false, actionButtonHeight);
@@ -2578,6 +2732,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
         case kTaskComplete: {
             std::unique_ptr<TaskResult> result(
                 reinterpret_cast<TaskResult*>(lParam));
+            if (const auto minutes = TripwireTriggerMinutes(*result); minutes && g_direct) {
+                BeginTripwireClose(window, minutes);
+                return 0;
+            }
             TextDocument document;
             const bool openText = result->display == kOpenText;
             const bool savedText = result->display == kSaveText;
@@ -2679,6 +2837,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
                     reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
                     savedText ? (L"Save failed. Your draft is still open.\n\n" + output).c_str() :
+                    HasOutputLine(result->output, "NTH_TRIPWIRE_LOCKED") ? L"Tripwire cooldown is active. See the console for the unlock time." :
                     unlockLocked ? L"Too many failed attempts. See the console for the unlock time." :
                     L"The operation did not complete successfully. Inspect the output panel before continuing.",
                             L"NothingThere", MB_OK | MB_ICONWARNING);
@@ -2758,7 +2917,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.8.2",
+        L"NothingThere v0.8.4",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;

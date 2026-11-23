@@ -20,6 +20,8 @@ function Reset-Fixture {
     if (Test-Path -LiteralPath $script:policyFile) { Remove-Item -LiteralPath $script:policyFile -Force }
     $unlockFile = Get-UnlockPolicyPath 'ATA-FIXTURE'
     if (Test-Path -LiteralPath $unlockFile) { Remove-Item -LiteralPath $unlockFile -Force }
+    $tripwireFile = $script:policyFile -replace '\.json$', '-tripwire.json'
+    if (Test-Path -LiteralPath $tripwireFile) { Remove-Item -LiteralPath $tripwireFile -Force }
     $script:disk = [pscustomobject]@{ Number=1; IsBoot=$false; IsSystem=$false; IsReadOnly=$false;
         IsOffline=$false; BusType='USB'; LogicalSectorSize=512; PartitionStyle='MBR'; UniqueId='fixture'; Size=$script:native }
     $script:part = [pscustomobject]@{ PartitionNumber=1; IsBoot=$false; IsSystem=$false; IsActive=$false;
@@ -266,6 +268,20 @@ Run-Workflow 'Close'
 $script:failAt = 'password'
 1..3 | ForEach-Object { Expect-Failure { Run-Workflow 'Open' } 'simulated password' }
 Assert-True (!(Test-Path -LiteralPath $unlockFile)) 'Blank settings created a lockout policy'
+
+Reset-Fixture
+$script:fixtureUnlockTime = 1800000000
+Run-Workflow 'Create'
+$target = Get-SessionTarget 'fixture' $script:native 512
+Expect-Failure { Invoke-VaultWorkflow Close 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 5 ('A' * 64) } 'original exposed vault'
+Invoke-VaultWorkflow Close 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 5 $target
+Assert-True ($script:current -eq $script:native-512MB -and !$script:events.Contains('zero-verified')) 'Tripwire should conceal without erasing'
+$script:events.Clear()
+Expect-Failure { Run-Workflow 'Open' } 'tripwire cooldown'
+Assert-True (!($script:events -like 'backend:--restore-native*') -and !$script:events.Contains('verify-direct')) 'Tripwire cooldown allowed exposure'
+$script:fixtureUnlockTime += 300
+Run-Workflow 'Open'
+Assert-True ($script:events.Contains('verify-direct')) 'Expired tripwire cooldown blocked legitimate opening'
 
 Reset-Fixture
 Run-Workflow 'Plan'

@@ -47,9 +47,41 @@ BEGIN
     PUSHBUTTON "Cancel", IDCANCEL, 242, 165, 58, 16
 END
 
+IDD_TRIPWIRE_DEMO DIALOGEX 0, 0, 370, 144
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Tripwire image demo"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Choose an existing NothingThere vault image. The wipe simulation runs in memory.", -1, 10, 9, 350, 18
+    LTEXT "Vault image", -1, 10, 34, 70, 12
+    EDITTEXT IDC_TRIPWIRE_IMAGE, 82, 30, 217, 18, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON "Browse...", IDC_TRIPWIRE_BROWSE_IMAGE, 305, 30, 55, 18
+    LTEXT "Bait source file", -1, 10, 58, 70, 12
+    EDITTEXT IDC_TRIPWIRE_SOURCE, 82, 54, 217, 18, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON "Browse...", IDC_TRIPWIRE_BROWSE_SOURCE, 305, 54, 55, 18
+    LTEXT "Path in vault", -1, 10, 82, 70, 12
+    EDITTEXT IDC_TRIPWIRE_PATH, 82, 78, 278, 18, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "The source file is only needed when creating bait.", -1, 82, 101, 278, 13
+    DEFPUSHBUTTON "Create bait", IDOK, 112, 119, 71, 16
+    PUSHBUTTON "Run simulation", IDC_TRIPWIRE_SIMULATE, 189, 119, 96, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 291, 119, 69, 16
+END
+
+IDD_TRIPWIRE_DURATION DIALOGEX 0, 0, 310, 95
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Create tripwire file"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Opening this bait in NothingThere closes the vault and starts the timer.", -1, 10, 9, 290, 20
+    LTEXT "Lockout duration (minutes)", -1, 10, 40, 200, 14
+    EDITTEXT IDC_TRIPWIRE_DURATION, 228, 36, 72, 18, ES_NUMBER | WS_TABSTOP
+    DEFPUSHBUTTON "Create", IDOK, 178, 68, 58, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 242, 68, 58, 16
+END
+
 1 VERSIONINFO
-FILEVERSION 0,8,2,0
-PRODUCTVERSION 0,8,2,0
+FILEVERSION 0,8,4,0
+PRODUCTVERSION 0,8,4,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -58,9 +90,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "NothingThere"
-            VALUE "FileVersion", "0.8.2"
+            VALUE "FileVersion", "0.8.4"
             VALUE "ProductName", "NothingThere"
-            VALUE "ProductVersion", "0.8.2"
+            VALUE "ProductVersion", "0.8.4"
         END
     END
     BLOCK "VarFileInfo"

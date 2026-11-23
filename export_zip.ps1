@@ -107,7 +107,10 @@ try {
     if (!$process.Start()) { throw 'Could not start ZIP source reader.' }
     $errors = $process.StandardError.ReadToEndAsync()
     $reader = [IO.BinaryReader]::new($process.StandardOutput.BaseStream)
-    if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)) -cne "NTHZIP1`0") {
+    $streamHeader = $reader.ReadBytes(8)
+    if ([Text.Encoding]::ASCII.GetString($streamHeader) -cne "NTHZIP1`0") {
+        # The backend can refuse the export before emitting any archive data.
+        if (!$streamHeader.Length) { $null = $process.WaitForExit(2000) }
         throw 'The filesystem backend did not return a valid export stream.'
     }
     $count = $reader.ReadUInt64()
@@ -210,16 +213,22 @@ try {
     Write-Host "Saved 7z: $destination"
 } catch {
     $failure = $_
+    $tripwireTriggered = $false
     if ($process) {
         try { if (!$process.HasExited) { $process.Kill() }; $process.WaitForExit() } catch {}
         if ($errors) {
-            try { $diagnostics = $errors.GetAwaiter().GetResult(); if ($diagnostics) { Write-Host $diagnostics.TrimEnd() } } catch {}
+            try {
+                $diagnostics = $errors.GetAwaiter().GetResult()
+                if ($diagnostics) { Write-Host $diagnostics.TrimEnd() }
+                $tripwireTriggered = $process.ExitCode -eq 72 -and $diagnostics -match '(?m)^NTH_TRIPWIRE_LOCK [0-9]+\r?$'
+            } catch {}
         }
     }
     if ($archiver) {
         try { if (!$archiver.HasExited) { $archiver.Kill() }; $archiver.WaitForExit() } catch {}
     }
     Write-Error $failure -ErrorAction Continue
+    if ($tripwireTriggered) { exit 72 }
     exit 1
 } finally {
     $vaultPassword = ''

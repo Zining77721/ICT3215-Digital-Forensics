@@ -79,6 +79,31 @@ int main(int argc, char** argv) {
         { Store store; Check(store.Open(image), "tampered image metadata did not open");
           Check(!store.Verify(), "ciphertext tampering was not detected"); }
 
+        const auto tripwireImage = root + "\\encrypted-tripwire.nth";
+        { Store store; Check(store.Create(tripwireImage, 1), "encrypted tripwire image creation failed");
+          Check(store.PutTripwire(source, "/bait.pdf"), "encrypted tripwire creation failed");
+          Check(!store.PutTripwire(source, "/bait.pdf"), "tripwire creation replaced an existing file"); }
+        const auto tripwireRaw = ReadBytes(tripwireImage);
+        Check(!Contains(tripwireRaw, marker), "encrypted tripwire leaked file contents");
+        SetPassword(wrongPassword);
+        { Store store; Check(!store.Open(tripwireImage), "wrong password unlocked a tripwire image"); }
+        SetPassword(password);
+        { Store store; Check(store.Open(tripwireImage, true), "encrypted tripwire image failed to reopen read-only");
+          Check(store.SimulateTripwire("/bait.pdf"), "encrypted tripwire did not trigger the simulation");
+          Check(store.Get("/bait.pdf", output), "encrypted bait export failed"); }
+        Check(ReadBytes(output) == recovered && ReadBytes(tripwireImage) == tripwireRaw,
+              "tripwire open changed the file bytes or the image");
+
+        g_testRegion = TestRegion{tripwireImage, 0, 2048};
+        { Store store; Check(store.Open("region"), "timed tripwire fixture did not open");
+          Check(store.PutTripwire(source, "/timed-bait.pdf", 5), "timed tripwire creation failed");
+          Check(store.Rename("/timed-bait.pdf", "/renamed-timed.pdf"), "timed tripwire rename failed"); }
+        { Store store; Check(store.Open("region"), "timed tripwire metadata did not reopen");
+          Check(store.TripwireMinutes("/renamed-timed.pdf") == 5 && store.ExportTripwireMinutes() == 5 &&
+                store.TripwireMinutes("/bait.pdf") == 0, "timed tripwire policy did not round trip");
+          Check(store.Verify(), "verification could not read timed tripwire metadata and contents"); }
+        g_testRegion.reset();
+
         nthcrypto::Wipe(g_storePassword);
         std::cout << "ALL ENCRYPTED STORE TESTS PASSED - raw plaintext absent, correct-password round trip, wrong-password rejection and tamper detection\n";
         return 0;

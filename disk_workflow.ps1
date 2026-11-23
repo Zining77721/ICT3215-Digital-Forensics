@@ -9,7 +9,9 @@ param(
     [switch]$PasswordStdin,
     [ValidateRange(0,999)][int]$MaxUnlockAttempts = 0,
     [ValidateRange(0,10080)][int]$LockoutMinutes = 0,
-    [ValidateRange(0,10080)][int]$AttemptWindowMinutes = 0
+    [ValidateRange(0,10080)][int]$AttemptWindowMinutes = 0,
+    [ValidateRange(0,10080)][int]$TripwireMinutes = 0,
+    [ValidatePattern('^[0-9A-F]{64}$')][string]$TripwireTarget
 )
 
 # Windows Storage handles NTFS relocation and partition resizing together.
@@ -180,6 +182,21 @@ function Read-UnlockPolicy($Path, $Target) {
 
 function Get-UnlockTime {
     [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+}
+
+function Read-TripwireLock($Path, $Target) {
+    if (!(Test-Path -LiteralPath $Path)) { return $null }
+    $record = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($record.Version -ne 1 -or $record.Target -cne $Target -or
+        ($record.Until -isnot [int] -and $record.Until -isnot [long]) -or $record.Until -le 0) {
+        throw 'Saved tripwire lock belongs to a different vault or is invalid.'
+    }
+    return $record
+}
+
+function Show-TripwireLock([long]$Until) {
+    $local = [DateTimeOffset]::FromUnixTimeSeconds($Until).ToLocalTime()
+    Write-Host "Tripwire lock until $($local.ToString('yyyy-MM-dd HH:mm:ss zzz'))."
 }
 
 function Assert-UnlockAvailable($Policy) {
@@ -441,7 +458,8 @@ function Save-WorkflowStage {
 function Invoke-VaultWorkflowCore {
     param([ValidateSet('Plan','Prepare','Create','Open','Close','Online','Destroy')][string]$Operation,
           [int]$Number, [UInt64]$HiddenMiB, [string]$Serial, [bool]$Approved, [bool]$Wait = $false,
-          [string]$ResumeKey, [int]$MaxAttempts, [int]$CooldownMinutes, [int]$WindowMinutes)
+          [string]$ResumeKey, [int]$MaxAttempts, [int]$CooldownMinutes, [int]$WindowMinutes,
+          [int]$BaitMinutes, [string]$BaitTarget)
     if ([string]::IsNullOrWhiteSpace($Serial)) { throw 'Run Test ATA first; an exact ATA serial is required.' }
     if ($Number -lt 0 -or $Number -gt 63 -or
         ($Operation -ne 'Open' -and ($HiddenMiB -lt 1 -or $HiddenMiB -gt 131071))) {
@@ -470,8 +488,17 @@ function Invoke-VaultWorkflowCore {
     $hiddenBytes = $HiddenMiB * 1MB
     $unlockPath = Get-UnlockPolicyPath $Serial
     $unlockTarget = Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB
+    $tripwirePath = (Get-HpaPolicyPath $Serial) -replace '\.json$', '-tripwire.json'
     $unlockPolicy = if ($Operation -in @('Open','Close')) { Read-UnlockPolicy $unlockPath $unlockTarget }
-    if ($Operation -eq 'Open') { Assert-UnlockAvailable $unlockPolicy }
+    if ($Operation -eq 'Open') {
+        $tripwireLock = Read-TripwireLock $tripwirePath $unlockTarget
+        if ($tripwireLock -and $tripwireLock.Until -gt (Get-UnlockTime)) {
+            Write-Host 'NTH_TRIPWIRE_LOCKED'
+            Show-TripwireLock $tripwireLock.Until
+            throw 'This vault is in a tripwire cooldown.'
+        }
+        Assert-UnlockAvailable $unlockPolicy
+    }
     if ($hiddenBytes -ge $initial.Ata.Native) { throw 'HPA storage must be smaller than the disk.' }
     if ($policy -and $policy.Mode -eq 'Hidden' -and [UInt64]$policy.HiddenMiB -ne $HiddenMiB) {
         if ($Operation -in @('Plan','Prepare','Create')) {
@@ -479,6 +506,17 @@ function Invoke-VaultWorkflowCore {
             throw "An existing $($policy.HiddenMiB) MiB HPA is recorded for this disk ($exposure). It cannot be overwritten with a different size. Open it, or set HPA size to $($policy.HiddenMiB) MiB and use Destroy & reclaim. After reclamation, choose any new size."
         }
         throw 'HPA size does not match the saved persistent HPA. Enter its original size.'
+    }
+    if ($BaitMinutes) {
+        if ($BaitTarget -cne $unlockTarget -or !$initial.Disk.IsOffline -or
+            $initial.Ata.Current -ne $initial.Ata.Native) {
+            throw 'Tripwire lock refused because the original exposed vault session could not be verified.'
+        }
+        $prior = Read-TripwireLock $tripwirePath $unlockTarget
+        $until = (Get-UnlockTime) + $BaitMinutes * 60
+        if ($prior) { $until = [Math]::Max([long]$until, [long]$prior.Until) }
+        Write-AtomicJson $tripwirePath ([ordered]@{ Version=1; Target=$unlockTarget; Until=$until })
+        Show-TripwireLock $until
     }
     try {
         if ($Operation -in @('Close','Online')) {
@@ -642,6 +680,7 @@ function Invoke-VaultWorkflowCore {
             } else { Write-Host 'No NTFS partition exists to extend; native capacity is available.' }
             Write-HpaPolicy $Serial $identity $initial.Ata.Native 0 'Native'
             if (Test-Path -LiteralPath $unlockPath) { Remove-Item -LiteralPath $unlockPath }
+            if (Test-Path -LiteralPath $tripwirePath) { Remove-Item -LiteralPath $tripwirePath }
             Save-WorkflowStage $Number $Serial $Operation 'Complete: HPA storage erased, native capacity available, NTFS extended if present' $HiddenMiB
             return
         }
@@ -701,6 +740,7 @@ function Invoke-VaultWorkflowCore {
                 }
                 Write-AtomicJson $unlockPath $receipt
             } elseif (Test-Path -LiteralPath $unlockPath) { Remove-Item -LiteralPath $unlockPath }
+            if (Test-Path -LiteralPath $tripwirePath) { Remove-Item -LiteralPath $tripwirePath }
         }
         Save-WorkflowStage $Number $Serial $Operation 'Prepared; disk offline and native range exposed' $HiddenMiB
         if ($Operation -eq 'Create') { Write-Host "NTH_SESSION_TARGET $(Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB)" }
@@ -727,7 +767,12 @@ function Invoke-VaultWorkflow {
     param([string]$Operation, [int]$Number, [UInt64]$HiddenMiB, [string]$Serial,
           [bool]$Approved, [bool]$Wait = $false, [string]$ResumeKey = '',
           [ValidateRange(0,999)][int]$MaxAttempts = 0, [ValidateRange(0,10080)][int]$CooldownMinutes = 0,
-          [ValidateRange(0,10080)][int]$WindowMinutes = 0)
+          [ValidateRange(0,10080)][int]$WindowMinutes = 0,
+          [ValidateRange(0,10080)][int]$BaitMinutes = 0, [string]$BaitTarget = '')
+    if (($BaitMinutes -gt 0 -or $BaitTarget) -and
+        ($Operation -ne 'Close' -or $BaitMinutes -lt 1 -or $BaitTarget -cnotmatch '^[0-9A-F]{64}$')) {
+        throw 'A tripwire cooldown requires the matching verified close session.'
+    }
     if (($MaxAttempts -gt 0) -ne ($CooldownMinutes -gt 0) -or
         ($WindowMinutes -gt 0 -and $MaxAttempts -eq 0) -or
         ($MaxAttempts -gt 0 -and $Operation -ne 'Create')) {
@@ -739,7 +784,7 @@ function Invoke-VaultWorkflow {
     try {
         try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (!$held) { throw 'Another NothingThere disk workflow is running for this drive.' }
-        Invoke-VaultWorkflowCore $Operation $Number $HiddenMiB $Serial $Approved $Wait $ResumeKey $MaxAttempts $CooldownMinutes $WindowMinutes
+        Invoke-VaultWorkflowCore $Operation $Number $HiddenMiB $Serial $Approved $Wait $ResumeKey $MaxAttempts $CooldownMinutes $WindowMinutes $BaitMinutes $BaitTarget
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -747,7 +792,7 @@ function Invoke-VaultWorkflow {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget $MaxUnlockAttempts $LockoutMinutes $AttemptWindowMinutes }
+    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget $MaxUnlockAttempts $LockoutMinutes $AttemptWindowMinutes $TripwireMinutes $TripwireTarget }
     catch {
         [Console]::Error.WriteLine("[$Action] $($_.Exception.Message)")
         exit 1

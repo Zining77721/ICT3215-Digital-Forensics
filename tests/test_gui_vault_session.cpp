@@ -952,6 +952,37 @@ void TestVaultPasswordDialogs(HWND parent) {
     DestroyWindow(dialog);
 }
 
+void TestTripwireDemoDialog(HWND parent) {
+    RECT importBounds{}, baitBounds{};
+    GetWindowRect(GetDlgItem(g_pages[0], ID_IMPORT), &importBounds);
+    Check(GetWindowRect(GetDlgItem(g_pages[0], ID_CREATE_TRIPWIRE), &baitBounds) &&
+          baitBounds.top == importBounds.top && baitBounds.left >= importBounds.right,
+        "the tripwire button is not beside Import file");
+    TaskResult trigger;
+    trigger.directSource = true;
+    trigger.exitCode = 72;
+    trigger.output = "Other diagnostic\r\nNTH_TRIPWIRE_LOCK 5\r\n";
+    Check(TripwireTriggerMinutes(trigger) == 5, "valid tripwire event was ignored");
+    trigger.exitCode = 1;
+    Check(TripwireTriggerMinutes(trigger) == 0, "generic failure was accepted as a tripwire event");
+    const auto command = WorkflowCommand(L"Close", L"1", L"64", L"ATA-FIXTURE", {}, {}, 5, std::wstring(64, L'A'));
+    Check(command.find(L"-TripwireMinutes") != std::wstring::npos && command.find(L"-TripwireTarget") != std::wstring::npos,
+        "the close workflow did not persist the tripwire cooldown");
+    for (const int action : {IDOK, IDC_TRIPWIRE_SIMULATE}) {
+        TripwireDemo demo;
+        const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DEMO), parent,
+            TripwireDemoProcedure, reinterpret_cast<LPARAM>(&demo));
+        Check(dialog && GetDlgItem(dialog, IDOK) && GetDlgItem(dialog, IDC_TRIPWIRE_SIMULATE),
+            "tripwire demo dialog or actions did not load");
+        SetDlgItemTextW(dialog, IDC_TRIPWIRE_IMAGE, L"C:\\Test Images\\demo.nth");
+        if (action == IDOK) SetDlgItemTextW(dialog, IDC_TRIPWIRE_SOURCE, L"C:\\Test Images\\bait.txt");
+        SendMessageW(dialog, WM_COMMAND, action, 0);
+        Check(demo.image == L"C:\\Test Images\\demo.nth" && demo.vaultPath == L"/my-bait.txt" &&
+              demo.source.empty() == (action == IDC_TRIPWIRE_SIMULATE), "tripwire demo captured incorrect inputs");
+        DestroyWindow(dialog);
+    }
+}
+
 void TestTextEditor(HWND parent) {
     TextDocument document;
     document.path = L"/folder/notes.txt";
@@ -1136,6 +1167,8 @@ int main() {
         TestWindowLayout(parent);
         TestIdleSessionRecovery();
         TestVaultPasswordDialogs(parent);
+        TestTripwireDemoDialog(parent);
+        std::cout << "TRIPWIRE DEMO DIALOG TESTS PASSED - create and simulation inputs\n";
         std::cout << "VAULT PASSWORD DIALOG TESTS PASSED - visible creation fields, blank and configured settings, password cleanup and unlock layout\n";
         TestTextEditor(parent);
         std::cout << "PLAINTEXT BUFFER CLEANUP TESTS PASSED - allocations zeroed before release, growth, short strings, shortened tails, task lifetimes, stack buffers and native editor destruction\n";
