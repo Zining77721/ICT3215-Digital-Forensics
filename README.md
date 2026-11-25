@@ -1,4 +1,4 @@
-# NothingThere v0.8.4
+# NothingThere v0.9.2
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -12,13 +12,13 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.8.4.exe
+.\NothingThereApp-v0.9.2.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
 Administrator. Keep these runtime files together in the project root:
 
-- `NothingThereApp-v0.8.4.exe`: graphical interface.
+- `NothingThereApp-v0.9.2.exe`: graphical interface.
 - `nothingthere.exe`: disk identification, ATA operations and capacity checks.
 - `nothingthere-store.exe`: filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
@@ -55,6 +55,16 @@ The test runner accepts `-BinaryDirectory` and `-TestBinaryDirectory`.
 HPA policy to a disk's identity and support reopening and reclamation recovery.
 `operation-N.json` records workflow stages; `nothingthere-gui.log` contains
 operation diagnostics. File preview contents are excluded from the audit log.
+The console uses short progress and error messages. Transport diagnostics,
+internal control markers and exit codes remain in `nothingthere-gui.log`.
+**Test ATA** continues to show the full hardware checks. Console formatting
+does not change file previews or the backend responses used for recovery.
+`hpa-state-*-open.json` retains a detected vault size before Open temporarily
+exposes native capacity. It allows retrying a failed unlock without guessing the
+size, including when no persistent-policy receipt exists. The hint is bound to
+the drive identity and native capacity; password and filesystem verification
+are still required. It does not certify persistent concealment or authorize
+erasure. Successful concealment or reclamation clears the hint.
 
 ## Supported hardware and layouts
 
@@ -80,26 +90,25 @@ leaves their normal area unformatted.
 2. Enter **HPA size** in whole MiB. In **Disk Tools**, run **Plan / shrink check**
    with native capacity exposed and the disk online. It queries Windows' supported
    shrink limit and reports a plan without resizing the disk.
-3. In **HPA Storage**, click **Prepare HPA storage** and confirm. The workflow
+3. In **HPA Storage**, click **Create vault** and confirm. The workflow
    shrinks the NTFS partition/filesystem if necessary, preserves a 1 MiB gap,
    verifies the boundary, takes the disk offline and initialises the filesystem
    in the reserved final sectors. An existing filesystem is protected against
    accidental reinitialisation.
-   Enter and confirm a strong password of at least 12 printable ASCII characters
-   in **Create vault password and retry settings**. The **Optional password
-   lockout** section has **Max failed attempts**, **Count failures within
-   the last (minutes)**, and **Lockout duration (minutes)**. Leave **Max
-   failed attempts** blank for unlimited retries.
-   Continue to create an
-   encrypted NTHFS3 vault; the password is not stored on disk and cannot be reset.
+   In **Create vault password**, enter and confirm a password of 12-128 printable
+   ASCII characters. New HPA vaults are always encrypted in NTHFS3 format.
+   The **Optional password
+   lockout** section has **Failed attempts**, **Count failures within (minutes)**,
+   and **Lockout duration (minutes)**. Leave **Failed attempts** blank for unlimited
+   retries. Encryption passwords are not stored on disk and cannot be reset.
 4. Manage files in the open editing session. Source and export files should be
    on another accessible volume because the selected disk's NTFS volume is offline.
    Successful file edits are saved immediately.
-5. Click **Close & conceal HPA**. The workflow verifies stored files, applies the
+5. Click **Close & hide vault**. The workflow verifies stored files, applies the
    saved hidden boundary and checks ATA, driver, Windows and available SCSI capacity
    views before bringing the normal NTFS volume online.
-6. To access the stored files again, click **Open HPA files** and enter the same
-   password. The app derives the
+6. To access the stored files again, click **Open vault** and enter the same
+   password. Leave it blank only for an existing unencrypted vault. The app derives the
    reserved size from the active HPA boundary or a matching saved receipt, verifies
    the filesystem and fills **HPA size** automatically. Disk identity and size are
    pinned during editing and remain pinned while a Close is incomplete.
@@ -137,7 +146,7 @@ data drive. For a dedicated drive that will never need to boot:
    ```
 4. Repeat the inspection and verify that `IsActive` now reads `False`. Run
    **Disk Tools → Plan / shrink check**. Once it reports `READY`, run
-   **Prepare HPA storage** again.
+   **Create vault** again.
 
 ## Manage files and folders
 
@@ -159,7 +168,7 @@ including collision checks against collapsed contents.
 | **Rename** or double-click | Opens the native Windows name editor. Enter saves and Escape cancels. Folder contents keep their relative paths. |
 | Internal drag | Moves a file or populated folder into a destination folder, or to root when dropped on empty space. Target highlighting and edge scrolling help navigation. |
 | **Delete** | Deletes the selected file or empty folder. |
-| **View / edit selected .txt** | Opens the CRC-verified file in a separate editor. **Save to HPA** replaces the same file and refreshes the list. Closing with unsaved edits prompts before discarding them. |
+| **View / edit text** | Opens the CRC-verified file in a separate editor. **Save to vault** replaces the same file and refreshes the list. Closing with unsaved edits prompts before discarding them. |
 | **Export copy** | Saves a copy of the selected file to an accessible volume. |
 | **Export private 7z** | Exports the complete current tree inside a 7z AES-256 container with encrypted headers. Neither original names nor contents can be listed without the current vault password. |
 
@@ -180,7 +189,12 @@ Dropping into the current parent leaves the item in place.
 
 ## Encryption and password behaviour
 
-At vault creation, leave **Max failed attempts** blank for unlimited retries, or
+New HPA vaults require a password of 12-128 printable ASCII characters and use
+encrypted NTHFS3 storage. Blank passwords are rejected before disk preparation
+or creation. They remain supported only for opening and closing existing
+unencrypted vaults. Blank input cannot unlock an encrypted vault or remove its encryption.
+
+At vault creation, leave **Failed attempts** blank for unlimited retries, or
 enter 1–999 attempts and an attempt window and lockout duration of 1–10,080
 minutes each. For example, 3 attempts within the last 10 minutes can trigger a
 5-minute lockout. Failures age out individually. A successful unlock resets the
@@ -193,14 +207,14 @@ next to the app, so they survive restarts of the same installation. This is an
 app-level control. Other installations and tools with raw disk access can bypass
 it, and the setting does not limit offline guesses against a copy of the vault.
 
-New physical HPA vaults created by v0.8.2 use NTHFS3. Every file is encrypted
+Password-protected vaults use NTHFS3. Every file is encrypted
 independently with AES-256-GCM. A 256-bit key is derived from the password and a
 random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
 file has a random 96-bit nonce and a 128-bit authentication tag. Files are
 decrypted only after their tag verifies. The metadata snapshot is protected by
 HMAC-SHA256, so unauthorised changes are detected.
 
-File contents and signatures are ciphertext in the HPA. A raw disk viewer or
+In encrypted vaults, file contents and signatures are ciphertext in the HPA. A raw disk viewer or
 forensic acquisition can still reveal that a NothingThere vault exists and can
 see current paths, logical sizes, timestamps and allocation metadata. This
 version protects file contents, not metadata secrecy or plausible deniability.
@@ -229,11 +243,11 @@ flaw remain distinct attack paths.
 Existing NTHFS1 v1/v2 vaults are unencrypted. v0.8.2 refuses to treat one as an
 encrypted vault; export any required data, erase/reclaim that old vault, and
 create a new password-protected vault. Merely opening an old vault does not
-encrypt it. **Close & conceal HPA** can verify and conceal an already-open legacy
+encrypt it. **Close & hide vault** can verify and conceal an already-open legacy
 vault so it is not stranded exposed; the console displays an explicit warning
-that its contents remain unencrypted. When opening or closing a known legacy
-vault, leave the password field blank to select explicit legacy mode. Blank is
-never accepted when creating a new vault. Source files and exported copies outside the HPA are also ordinary
+that its contents remain unencrypted. When opening or closing any unencrypted
+vault, leave the password field blank to select explicit legacy access.
+New unencrypted HPA vaults cannot be created. Source files and exported copies outside the HPA are also ordinary
 plaintext files and must be handled separately.
 
 See [Encryption verification](docs/ENCRYPTION_VERIFICATION.md) for the exact
@@ -318,7 +332,7 @@ unsafe upgrade.
 A batch publishes a single complete metadata snapshot. After an interrupted
 write, reopening selects a complete committed state, assuming the device honours
 ordered writes and flushes. The GUI clears potentially stale rows and requires
-**Open HPA files** before more edits. Check the committed result before retrying:
+**Open vault** before more edits. Check the committed result before retrying:
 the interrupted operation may already have succeeded. Capacity may still be exposed.
 
 ## Persistent concealment and capacity verification
@@ -359,13 +373,13 @@ A port cycle requires its explicit confirmation.
 
 After an idle period, Windows may bring the disk online or the drive may return
 to its saved concealed capacity. If either condition is detected before a file
-operation starts, the app attempts **Open HPA files** once for the current session.
+operation starts, the app attempts **Open vault** once for the current session.
 It checks the same disk number, ATA serial, Windows disk identity, native capacity
 and HPA size, takes the disk offline, and verifies the stored files. The pending
 action then runs with the original selection and any unsaved text.
 
 If recovery fails, inspect the log. If the disk number changed, use **Detect
-disks**, select the returned drive and use **Open HPA files**. An interrupted
+disks**, select the returned drive and use **Open vault**. An interrupted
 write requires reopening and checking the stored result before deciding whether
 to retry it.
 
@@ -375,7 +389,20 @@ to return after power loss, subject to confirmation on the actual drive and adap
 
 ## Destroy and reclaim
 
-In **Disk Tools**, **Destroy & reclaim** performs a confirmed workflow:
+**Erase & reclaim** first detects the reservation with read-only queries. The
+confirmation shows the selected drive, ATA serial and detected size in MiB; the
+HPA size input is not used for this button. Detection uses the active HPA boundary,
+a matching saved persistent reservation, or a matching pending erasure/reclamation
+receipt. Missing or conflicting evidence stops the operation. An Open recovery
+hint alone cannot authorize automatic destruction.
+
+Cancelling the confirmation makes no disk changes. After confirmation, the
+workflow checks the detected target again before erasing. Destroy continues to
+require confirmation rather than the vault password. Direct command-line Destroy
+calls still require an explicit original `-SizeMiB`; `-Action DetectDestroy`
+provides a read-only size and target for callers that implement confirmation.
+
+In **Disk Tools**, **Erase & reclaim** performs a confirmed workflow:
 
 1. Verify disk identity, HPA size and partition boundaries; take the disk offline.
 2. Expose native capacity and overwrite the complete reserved range with zeros.
@@ -391,7 +418,7 @@ shrink is not automatically rolled back after a later failure.
 
 After verified erasure and accepted native restoration, `ReclaimMiB` in the saved
 receipt identifies pending extension work. If reconnection waiting expires,
-**Destroy & reclaim** with the original size resumes with read-only identity,
+**Erase & reclaim** detects the original reservation and resumes with read-only identity,
 layout, capacity and complete zero checks. Changed data, size or identity prevents
 extension. Successful extension clears the checkpoint. `operation-N.json` is a
 diagnostic record; the HPA receipt supplies the guarded reclamation state.
@@ -406,6 +433,11 @@ authenticated by the inner WinZip AES-256 layer and were already authenticated a
 CRC-checked while being read from NTHFS3. The outer 7z AES-256 layer encrypts its
 header, hiding the inner archive name and all original metadata until unlocked.
 The editing session stays open and the normal volume stays offline.
+
+The GUI's private archive export requires an encrypted vault because it uses
+the vault password. For unencrypted storage, **Export copy** remains available;
+the export script also supports a separate archive password through
+`-ArchivePasswordStdin`.
 
 The backend holds the source exclusively while streaming a verified snapshot to
 `export_zip.ps1`. SharpZipLib first produces an already encrypted inner archive;
@@ -433,58 +465,81 @@ nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL delete /documen
 ```
 
 The backend also supports file-backed images for software testing. Run it without
-arguments to inspect its command syntax. Use the GUI's **Destroy & reclaim** for
+arguments to inspect its command syntax. Use the GUI's **Erase & reclaim** for
 coordinated erasure, permanent capacity restoration and NTFS extension.
 
-### Timed tripwire files
+### Destructive tripwire files
 
 With an encrypted HPA vault open, click **Create tripwire file** beside **Import
-file**. Choose a source file with a new filename and set a lockout duration
-from 1 to 10,080 minutes. Opening or exporting the bait through NothingThere
-closes and conceals the vault and starts the timer. A private 7z export that would
-include bait triggers the lock as well. Ordinary file listing and verification
-leave the timer alone.
+file**. The button is disabled when no encrypted vault is open.
+Accept the warning that the bait arms permanent erasure of **all files
+and folders in this HPA vault**. The warning defaults to No. NothingThere generates
+new text in memory, with a random size from **1 to 16 KiB**, and stores it as
+`Tripwire.txt` in the selected directory. Existing names are skipped using
+`Tripwire (2).txt`, `Tripwire (3).txt`, etc. No source file or import option is used.
+Available space and metadata reserves are checked before committing a new entry.
+If space is limited, the random-size upper bound is reduced; less than 1 KiB of
+available data space is refused.
 
-The cooldown survives app restarts and applies to NothingThere on this
-installation. It is independent of the failed-password retry policy. The
-trigger leaves the bait and other vault files intact. Third-party tools do not
-enforce this cooldown, and older NothingThere builds cannot interpret the new
-tripwire entry in a vault snapshot. Use v0.8.4 or later with timed bait files.
+The normal Rename action can change the full name, including its extension or
+removing the extension entirely. Renaming preserves the generated bytes, size and
+armed status. The size is randomised once, at creation. Creation refreshes the
+list without previewing the file; a collapsed destination stays collapsed.
+Erasure is the only physical-tripwire response; there
+is no duration setting.
 
-### Tripwire files in disposable images
+Previewing/editing the bait, exporting a copy of it, or exporting the whole vault
+as private 7z triggers erasure automatically, with no further confirmation. The
+backend refuses the read/export before returning file data. The GUI then runs a
+disk-identity/session-checked workflow that overwrites the complete reserved
+region with zeros, flushes and reads it back to verify every byte, then conceals
+the erased region. The HPA reservation and normal partition size are retained.
+The GUI shows neutral progress while the operation runs. It reports that vault
+contents are gone only after the backend confirms erasure and verification.
+Incomplete-operation and concealment failures remain visible. The diagnostic
+log retains the trigger and full workflow output.
+Listing, selecting, renaming, moving, deleting and verifying files do not trigger
+erasure. The tripwire flag survives renames, moves and content replacement.
 
-With no HPA vault open, **Create tripwire file** opens the image demo. Pick a disposable NothingThere vault
-image, a local bait source file, and a new path inside the vault. Click **Create
-bait**. Reopen the demo, select the same image and path, and click **Run
-simulation**. Enter the image password if encrypted or leave it blank for a
-legacy unencrypted image. The console reports the trigger and confirms that the
-in-memory test region was zeroed. The simulation opens the image read-only.
+**Existing timed tripwires also erase when accessed through this build.** Their
+old duration is ignored. Use the matching v0.9.2 GUI, backends and scripts together.
+Raw readers and modified clients can bypass application triggers; this is not
+a disk-controller rule. A direct backend invocation reports the erasure event
+and refuses access, but only the GUI starts the destructive workflow.
 
-The same operations are available on the command line:
+Before reporting a trigger, the backend writes and verifies password-authenticated
+erasure markers in both vault header sectors and the final reserved sector. The
+markers bind the erase to the ATA serial, native capacity and reserved size. Any
+surviving marker blocks normal access, including fallback to an unmodified backup
+header. A fresh installation needs no local receipt to enforce that refusal. The
+final-sector discovery anchor also identifies the reserved size when native
+capacity is exposed. It is a read-only location hint; recovery authenticates the
+marker before writing. Interrupted marker writes fail closed where a marker
+prefix survives. Disconnecting before the first marker persists can still prevent
+the pending state from reaching the disk.
 
-```powershell
-.\nothingthere-store.exe create-tripwire .\demo.nth .\bait.txt /my-bait.txt
-.\nothingthere-store.exe show .\demo.nth /my-bait.txt
-.\nothingthere-store.exe simulate-tripwire .\demo.nth /my-bait.txt
-```
+Erasure retains all marker sectors until the remaining region has been flushed
+and verified zero, then clears the header markers and finally the discovery
+anchor. An interrupted erase may be incomplete, but its surviving markers remain
+portable. A local `hpa-state-*-tripwire-erase.json` checkpoint supplies additional
+recovery information. On another installation, **Open vault** refuses the
+marked vault and prepares a recovery target; **Close & hide vault** resumes after
+the original password is supplied. Alternatively use **Erase & reclaim**.
+Command-line Close recovery requires the original size, exact serial, `-Confirmed`
+and `-PasswordStdin`. If erasure was already locally recorded as completed, retries
+only read-verify zeros before concealing; changed data is refused. A completed
+tripwire leaves no usable vault filesystem; recreate storage only after recovery
+and normal reclamation are done.
 
-A verified preview, editor read or individual export emits `NTH_TRIPWIRE_OPEN`
-with the operation and vault path. Opening the bait leaves the image intact.
-The marker follows the file through renames and edits. Redirect the command
-output if you want a log for the demo. Copying raw sectors, using another reader
-or opening a previously exported copy does not generate an event.
-
-For an encrypted image, use the normal password-input mode. Images containing
-tripwire entries should be used with the updated backend because older builds
-do not recognize the entry flag.
-
-Run `./tests/test_store.ps1` for the wipe simulation. The test creates its own
-disposable image, opens the bait, zeros an in-memory copy of its HPA bytes, and
-checks that the on-disk image hash is unchanged.
+If Open finds no vault header, it restores a known saved HPA boundary and returns
+the normal volume online if it was online before the attempt. If recovery fails,
+Open stays disabled until Close & hide vault completes. For an erased reservation
+left exposed by an older build, Close can restore concealment after verifying the
+entire reserved region is zero; it does not erase it again.
 
 ## Limits and verification
 
-Password-protected NTHFS3 vaults encrypt file contents; legacy vaults remain
+New HPA vaults use NTHFS3 encryption; existing legacy vaults remain
 unencrypted. The text editor supports UTF-8
 files up to 1 MiB, including ASCII and UTF-8 with a byte order mark. Other
 encodings without NUL bytes open read-only using the Windows code page. Export

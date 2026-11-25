@@ -36,7 +36,7 @@ HANDLE OpenVaultRegion(const PhysicalStoreTarget& target,
     if (!offline) return refuse("could not verify the Windows offline state.");
     if (!*offline) {
         std::cerr << "NTH_SESSION_NEEDS_OPEN\n";
-        return refuse("the USB disk is online; direct file access requires it to be offline.");
+        return refuse("the drive is online. Use Open vault to take it offline.");
     }
     alignas(4096) std::array<UCHAR, kIdentifySize> identify{};
     if (!RunIdentify(handle, identify)) return refuse("ATA identity unavailable.");
@@ -53,7 +53,7 @@ HANDLE OpenVaultRegion(const PhysicalStoreTarget& target,
             std::cerr << "NTH_SESSION_NEEDS_OPEN\n";
         std::cerr << "  ATA current sectors: " << current << "\n"
                   << "  ATA native sectors: " << *native << "\n";
-        return refuse("HPA storage is concealed or ATA capacity changed since opening. No file operation was started. Use Open HPA files again.");
+        return refuse("the vault is hidden or drive capacity changed. No file operation was started. Use Open vault again.");
     }
     sectors = target.sizeMiB * 2048ULL;
     if (sectors >= *native) return refuse("HPA storage must be smaller than the disk.");

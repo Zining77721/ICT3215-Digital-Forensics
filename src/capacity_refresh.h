@@ -97,8 +97,8 @@ int RefreshDiskCapacity(unsigned int number, const std::string& serial) {
         std::cout << "  Windows disk bytes: " << (lengthValid ? length.Length.QuadPart : -1) << "\n";
         if (bridgeBytes) std::cout << "  USB/SCSI reported bytes: " << *bridgeBytes << "\n";
         if (bridgeBytes && *bridgeBytes != expectedBytes) {
-            return stop(106, "CAPACITY VERIFICATION FAILED: the USB adapter's SCSI capacity differs from ATA. "
-                "This path has not demonstrated Windows concealment. Keep the disk offline; do not extend NTFS into the HPA storage region.");
+            return stop(106, "CAPACITY VERIFICATION FAILED: ATA and USB/SCSI capacities differ. "
+                "Keep the drive offline; do not extend NTFS until the capacities agree.");
         }
         if (lengthValid && static_cast<std::uint64_t>(length.Length.QuadPart) == expectedBytes) {
             std::cout << "CAPACITY REFRESH PASS - Windows disk length matches ATA visible capacity.\n";
@@ -107,8 +107,8 @@ int RefreshDiskCapacity(unsigned int number, const std::string& serial) {
         }
         if (attempt < 2) Sleep(200);
     }
-    return stop(107, "CAPACITY VERIFICATION FAILED: Windows still reports a different disk size after refresh. "
-        "Keep the disk offline. Reconnect only after a persistent setting was accepted; temporary overrides reset on power loss.");
+    return stop(107, "CAPACITY VERIFICATION FAILED: Windows still reports the old drive size. "
+        "Keep the drive offline. Reconnect only after a capacity setting was saved; temporary settings reset on power loss.");
 }
 
 } // namespace

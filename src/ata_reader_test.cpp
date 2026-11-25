@@ -2,6 +2,7 @@
 #include "physical_store.h"
 #include "capacity_refresh.h"
 #include "usb_cycle.h"
+#include "tripwire_marker.h"
 
 namespace {
 
@@ -417,6 +418,25 @@ int ZeroHpaRange(unsigned int diskNumber, std::uint64_t sizeMiB,
     if (!verifyOnly && !ConfirmExact("DESTROY HPA PHYSICALDRIVE" + std::to_string(diskNumber))) {
         close(); return 91;
     }
+    if (!verifyOnly) {
+        bool marked = false;
+        for (const auto sector : nthtripwire::MarkerSectors(sectors)) {
+            std::array<std::uint8_t, 512> header{};
+            if (!AtaTransferSectors28(disk, base + sector, header.data(), 1, false)) { close(); return 95; }
+            marked = marked || nthtripwire::LooksLikeMarker(header.data());
+        }
+        if (marked) {
+            const bool erased = nthtripwire::ErasePayloadThenMarkers(sectors,
+                [&](auto sector, auto* data, auto count) { return AtaTransferSectors28(disk, base + sector, data, count, false); },
+                [&](auto sector, const auto* data, auto count) {
+                    return AtaTransferSectors28(disk, base + sector, const_cast<UCHAR*>(data), count, true);
+                }, [&]() { return AtaFlushCache(disk); });
+            close();
+            if (!erased) { std::cerr << "Marked HPA erasure failed; surviving markers must be retained for recovery.\n"; return 95; }
+            std::cout << "DESTRUCTION VERDICT: PASS - all reserved bytes zeroed and verified; tripwire markers cleared last.\n";
+            return 0;
+        }
+    }
     constexpr DWORD chunk = 64 * 1024;
     std::vector<std::uint8_t> zeros(chunk, 0), check(chunk);
     const auto bytes = sectors * 512;
@@ -807,7 +827,7 @@ int TestDisk(unsigned int diskNumber) {
 }
 
 void PrintUsage(const char* executable) {
-    std::cout << "NothingThere v0.8.4 - encrypted persistent HPA storage manager\n\n"
+    std::cout << "NothingThere v0.9.2 - HPA storage manager\n\n"
               << "Usage:\n"
               << "  " << executable << " --list\n"
               << "  " << executable << " --disk NUMBER\n\n"
@@ -896,13 +916,22 @@ int main(int argc, char** argv) {
             const auto current = CurrentAddressableSectors(data);
             const auto native = QueryCredibleNativeSectors(h, current);
             const auto layout = QueryDiskLayout(h);
-            CloseHandle(h);
             if (!native || !current || current > *native || *native > 0x10000000ULL ||
                 !(IdentifyWord(data, 82) & (1u << 10)) || !layout.querySucceeded ||
                 layout.logicalSectorBytes != 512 || layout.style == PARTITION_STYLE_GPT) {
                 std::cerr << "REFUSED: requires credible legacy HPA capacity, 512-byte sectors and a RAW/MBR layout.\n";
+                CloseHandle(h);
                 return 4;
             }
+            // A read-only discovery anchor survives a move to a clean installation,
+            // including when native capacity is exposed and no local HPA receipt exists.
+            nthtripwire::Marker anchor{};
+            if (current == *native && AtaTransferSectors28(h, *native - 1,
+                    reinterpret_cast<UCHAR*>(&anchor), 1, false) &&
+                nthtripwire::ValidShape(anchor) && anchor.nativeSectors == *native) {
+                std::cout << "NTH_TRIPWIRE_REGION_MIB " << std::dec << anchor.regionSectors / 2048 << "\n";
+            }
+            CloseHandle(h);
             std::cout << "NTH_STATE " << std::dec << *native << " " << current << "\n";
             return 0;
         } catch (...) { return 1; }

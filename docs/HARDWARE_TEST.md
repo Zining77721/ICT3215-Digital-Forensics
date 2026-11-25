@@ -28,7 +28,7 @@ ATA, NTFS resizing, power-loss or USB-adapter behaviour.
 2. **Plan / shrink check** must report Windows' supported minimum and planned
    NTFS/partition size without changing the disk. Reject invalid size input and
    requests exceeding the supported shrinkable range.
-3. Run **Prepare HPA storage** and confirm the change. Require verified shrinking
+3. Run **Create vault** and confirm the change. Require verified shrinking
    where necessary, a 1 MiB partition-to-HPA gap, the exact requested reserved
    length, and an offline normal volume before filesystem initialisation.
 4. Confirm an existing filesystem is protected against accidental reinitialisation.
@@ -94,7 +94,7 @@ before rebuilding any fixture that cannot upgrade in place.
 
 ## Close, conceal and reopen
 
-1. Click **Close & conceal HPA**. Require filesystem verification and the correct
+1. Click **Close & hide vault**. Require filesystem verification and the correct
    persistent HPA policy bound to ATA serial, Windows identity, native size and
    reserved size.
 2. Require ATA current capacity to be native capacity minus the reserved range.
@@ -102,7 +102,7 @@ before rebuilding any fixture that cannot upgrade in place.
    online; an available fresh SCSI capacity response must also agree.
 3. Compare normal-file hashes and NTFS health with the baseline. The HPA filesystem
    must be inaccessible through ordinary Windows file access while concealed.
-4. Enter a different creation-size value, then **Open HPA files**. Require detection
+4. Enter a different creation-size value, then **Open vault**. Require detection
    of the actual stored size, successful filesystem verification and a locked size
    field throughout editing. An incomplete Close must keep its size pinned.
 5. Close/reopen the app between complete conceal/open cycles. Repeat opening when
@@ -142,12 +142,12 @@ before rebuilding any fixture that cannot upgrade in place.
 
 ## Stale editing sessions
 
-Open HPA files on the disposable disk, then power-cycle it while idle without
+Open vault on the disposable disk, then power-cycle it while idle without
 closing the app. Attempt a file action after the saved hidden boundary returns.
 Require source refusal, a cleared list and explicit reopen state. The ATA serial
 and reserved size must stay pinned, while the disk number can be corrected.
 
-Use **Open HPA files** to verify the existing tree before retrying. File mutations
+Use **Open vault** to verify the existing tree before retrying. File mutations
 must not be replayed automatically. Repeat the source-refusal check for private 7z export.
 A verified reopen or Close must clear the stale-session state.
 
@@ -168,8 +168,8 @@ The source must remain unchanged, and owned staging files must be cleaned up.
 
 ## Destruction and extension
 
-1. Record the partition offset/size. Run **Destroy & reclaim** with the exact HPA
-   size and explicit confirmation on disposable data.
+1. Record the partition offset/size. Run **Erase & reclaim**, check the detected HPA
+   size and drive identity, then confirm on disposable data.
 2. Require exposure, complete zero writes, flushing and read-back verification of
    every byte in the reserved range.
 3. Require accepted permanent native restoration and matching ATA/Windows capacity
@@ -186,7 +186,7 @@ The source must remain unchanged, and owned staging files must be cleaned up.
    requirement during Destroy. Reconnect within the wait period and require fresh
    identity, native-capacity and complete read-only zero checks before extension.
 2. Allow waiting to expire. Require a Native-mode receipt with pending `ReclaimMiB`.
-   After reconnection, retry **Destroy & reclaim** with the original size; it must
+   After reconnection, retry **Erase & reclaim**, confirming the detected reservation; it must
    verify and extend without rewriting the erased range or repeating persistent removal.
 3. Simulate changed erased bytes, wrong size/identity, an active HPA or partition
    overlap in mocks. Each must refuse resumed extension.

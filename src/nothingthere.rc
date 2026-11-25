@@ -10,7 +10,7 @@ CAPTION "HPA text editor"
 FONT 9, "Segoe UI"
 BEGIN
     EDITTEXT IDC_TEXT_BODY, 7, 7, 361, 194, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
-    PUSHBUTTON "Save to HPA", IDOK, 225, 211, 76, 16
+    PUSHBUTTON "Save to vault", IDOK, 225, 211, 76, 16
     PUSHBUTTON "Close", IDCANCEL, 307, 211, 61, 16
 END
 
@@ -19,69 +19,37 @@ STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Unlock HPA vault"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "Enter the vault password. Leave blank only for an existing legacy unencrypted vault.", -1, 10, 9, 265, 18
+    LTEXT "Enter the vault password. Leave blank only for an existing unencrypted vault.", -1, 10, 9, 265, 18
     LTEXT "Password", -1, 10, 34, 72, 12
     EDITTEXT IDC_VAULT_PASSWORD, 85, 31, 190, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
     DEFPUSHBUTTON "Unlock", IDOK, 153, 58, 58, 16
     PUSHBUTTON "Cancel", IDCANCEL, 217, 58, 58, 16
 END
 
-IDD_CREATE_VAULT_PASSWORD DIALOGEX 0, 0, 310, 187
+IDD_CREATE_VAULT_PASSWORD DIALOGEX 0, 0, 310, 203
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Create vault password and retry settings"
+CAPTION "Create vault password"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "Use at least 12 printable ASCII characters for the vault password.", -1, 10, 9, 290, 14
-    LTEXT "Password", -1, 10, 31, 82, 12
-    EDITTEXT IDC_VAULT_PASSWORD, 100, 27, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Confirm password", -1, 10, 55, 82, 12
-    EDITTEXT IDC_VAULT_PASSWORD_CONFIRM, 100, 51, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
-    GROUPBOX "Optional password lockout", -1, 10, 76, 290, 82
-    LTEXT "Max failed attempts (blank = unlimited)", -1, 20, 91, 205, 13
-    EDITTEXT IDC_VAULT_MAX_ATTEMPTS, 230, 87, 60, 18, ES_NUMBER | WS_TABSTOP
-    LTEXT "Count failures within the last (minutes)", -1, 20, 113, 205, 13
-    EDITTEXT IDC_VAULT_ATTEMPT_WINDOW, 230, 109, 60, 18, ES_NUMBER | WS_TABSTOP
-    LTEXT "Lockout duration (minutes)", -1, 20, 135, 205, 13
-    EDITTEXT IDC_VAULT_LOCKOUT_MINUTES, 230, 131, 60, 18, ES_NUMBER | WS_TABSTOP
-    DEFPUSHBUTTON "Continue", IDOK, 178, 165, 58, 16
-    PUSHBUTTON "Cancel", IDCANCEL, 242, 165, 58, 16
-END
-
-IDD_TRIPWIRE_DEMO DIALOGEX 0, 0, 370, 144
-STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Tripwire image demo"
-FONT 9, "Segoe UI"
-BEGIN
-    LTEXT "Choose an existing NothingThere vault image. The wipe simulation runs in memory.", -1, 10, 9, 350, 18
-    LTEXT "Vault image", -1, 10, 34, 70, 12
-    EDITTEXT IDC_TRIPWIRE_IMAGE, 82, 30, 217, 18, ES_AUTOHSCROLL | WS_TABSTOP
-    PUSHBUTTON "Browse...", IDC_TRIPWIRE_BROWSE_IMAGE, 305, 30, 55, 18
-    LTEXT "Bait source file", -1, 10, 58, 70, 12
-    EDITTEXT IDC_TRIPWIRE_SOURCE, 82, 54, 217, 18, ES_AUTOHSCROLL | WS_TABSTOP
-    PUSHBUTTON "Browse...", IDC_TRIPWIRE_BROWSE_SOURCE, 305, 54, 55, 18
-    LTEXT "Path in vault", -1, 10, 82, 70, 12
-    EDITTEXT IDC_TRIPWIRE_PATH, 82, 78, 278, 18, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "The source file is only needed when creating bait.", -1, 82, 101, 278, 13
-    DEFPUSHBUTTON "Create bait", IDOK, 112, 119, 71, 16
-    PUSHBUTTON "Run simulation", IDC_TRIPWIRE_SIMULATE, 189, 119, 96, 16
-    PUSHBUTTON "Cancel", IDCANCEL, 291, 119, 69, 16
-END
-
-IDD_TRIPWIRE_DURATION DIALOGEX 0, 0, 310, 95
-STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Create tripwire file"
-FONT 9, "Segoe UI"
-BEGIN
-    LTEXT "Opening this bait in NothingThere closes the vault and starts the timer.", -1, 10, 9, 290, 20
-    LTEXT "Lockout duration (minutes)", -1, 10, 40, 200, 14
-    EDITTEXT IDC_TRIPWIRE_DURATION, 228, 36, 72, 18, ES_NUMBER | WS_TABSTOP
-    DEFPUSHBUTTON "Create", IDOK, 178, 68, 58, 16
-    PUSHBUTTON "Cancel", IDCANCEL, 242, 68, 58, 16
+    LTEXT "Enter and confirm a password of 12-128 printable ASCII characters. It cannot be reset.", -1, 10, 9, 290, 26
+    LTEXT "Password (required)", -1, 10, 47, 82, 12
+    EDITTEXT IDC_VAULT_PASSWORD, 100, 43, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Confirm password", -1, 10, 71, 82, 12
+    EDITTEXT IDC_VAULT_PASSWORD_CONFIRM, 100, 67, 200, 18, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    GROUPBOX "Optional password lockout", -1, 10, 92, 290, 82
+    LTEXT "Failed attempts (blank = unlimited)", -1, 20, 107, 205, 13
+    EDITTEXT IDC_VAULT_MAX_ATTEMPTS, 230, 103, 60, 18, ES_NUMBER | WS_TABSTOP
+    LTEXT "Count failures within (minutes)", -1, 20, 129, 205, 13
+    EDITTEXT IDC_VAULT_ATTEMPT_WINDOW, 230, 125, 60, 18, ES_NUMBER | WS_TABSTOP
+    LTEXT "Lockout duration (minutes)", -1, 20, 151, 205, 13
+    EDITTEXT IDC_VAULT_LOCKOUT_MINUTES, 230, 147, 60, 18, ES_NUMBER | WS_TABSTOP
+    DEFPUSHBUTTON "Continue", IDOK, 178, 181, 58, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 242, 181, 58, 16
 END
 
 1 VERSIONINFO
-FILEVERSION 0,8,4,0
-PRODUCTVERSION 0,8,4,0
+FILEVERSION 0,9,2,0
+PRODUCTVERSION 0,9,2,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -90,9 +58,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "NothingThere"
-            VALUE "FileVersion", "0.8.4"
+            VALUE "FileVersion", "0.9.2"
             VALUE "ProductName", "NothingThere"
-            VALUE "ProductVersion", "0.8.4"
+            VALUE "ProductVersion", "0.9.2"
         END
     END
     BLOCK "VarFileInfo"

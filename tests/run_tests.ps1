@@ -3,6 +3,7 @@ param(
     [string]$TestBinaryDirectory = (Join-Path $PSScriptRoot 'bin')
 )
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'test_password_input.ps1')
 & (Join-Path $PSScriptRoot 'test_store.ps1') -StoreExe (Join-Path $BinaryDirectory 'nothingthere-store.exe')
 & (Join-Path $PSScriptRoot 'test_export_zip.ps1') -StoreExe (Join-Path $BinaryDirectory 'nothingthere-store.exe')
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $PSScriptRoot 'test_workflow.ps1')
@@ -30,6 +31,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Reusable allocation tests failed.' }
     & (Join-Path $TestBinaryDirectory 'test_encrypted_store.exe') $testDirectory
     if ($LASTEXITCODE -ne 0) { throw 'Encrypted store tests failed.' }
+    & (Join-Path $PSScriptRoot 'test_tripwire_export.ps1') `
+        -TestBackendExe (Join-Path $TestBinaryDirectory 'test_encrypted_store.exe') `
+        -ImagePath (Join-Path $testDirectory 'encrypted-tripwire.nth') `
+        -RuntimeDirectory $BinaryDirectory -FixtureDirectory $testDirectory
 } finally {
     Remove-Item -LiteralPath $testDirectory -Recurse -Force
 }

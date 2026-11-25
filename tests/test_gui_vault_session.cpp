@@ -11,6 +11,143 @@ void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void TestConsoleCopy() {
+    TaskResult operation;
+    operation.exitCode = 0;
+    operation.display = L"Disk workflow: Open";
+    const auto raw = L"[Open] Taking disk offline\r\nATA IDENTIFY transport: SAT\n"
+        L"Type exactly 'RESTORE NATIVE PHYSICALDRIVE1' to continue: VERDICT: PASS - ATA IDENTIFY verified 100 sectors.\n"
+        L"NTH_SESSION_TARGET " + std::wstring(64, L'A') + L"\nNTH_VAULT_SIZE_MIB 120\n";
+    const auto shown = FormatConsoleOutput(operation, raw);
+    Check(shown.find(L"Taking disk offline") != std::wstring::npos && shown.find(L"120 MiB") != std::wstring::npos &&
+        shown.find(L"Drive capacity verified.") != std::wstring::npos, "console lost progress, verified size or success");
+    for (const auto* internal : {L"NTH_", L"ATA IDENTIFY transport", L"Type exactly", L"[Open]"})
+        Check(shown.find(internal) == std::wstring::npos, "routine console leaked internal control or transport text");
+    Check(FormatConsoleOutput(operation,
+        L"VERDICT: PASS - ATA IDENTIFY verified 100 sectors.\nCAPACITY REFRESH PASS - capacity matches.\n") ==
+        L"Drive capacity verified.\n", "console repeated consecutive capacity confirmations");
+    Check(ReadSessionTarget(std::string("NTH_SESSION_TARGET ") + std::string(64, 'A') + "\n") == std::wstring(64, L'A'),
+        "presentation changes broke raw session parsing");
+    operation.display = L"Disk workflow: Destroy";
+    const std::wstring refreshed = L"Capacity refresh requires adapter re-enumeration: Backend failed (106): ATA IDENTIFY transport: SAT\n"
+        L"CAPACITY VERIFICATION FAILED: stale capacity\nWARNING: preserve this unexpected warning\n"
+        L"[Destroy] Cycling selected USB storage port to refresh capacity\nNTH_DISK_NUMBER 6\nNTH_RECLAIM_PENDING\n";
+    const auto recovered = FormatConsoleOutput(operation, refreshed);
+    Check(recovered.find(L"Refreshing drive capacity...") != std::wstring::npos &&
+        recovered.find(L"CAPACITY VERIFICATION FAILED") == std::wstring::npos &&
+        recovered.find(L"preserve this unexpected warning") != std::wstring::npos &&
+        recovered.find(L"Disk 6") != std::wstring::npos && recovered.find(L"Reclamation pending") != std::wstring::npos,
+        "refresh hid a warning, lost reconnection details or showed a recovered failure");
+    operation.exitCode = 1;
+    Check(FormatConsoleOutput(operation, refreshed).find(L"CAPACITY VERIFICATION FAILED") != std::wstring::npos,
+        "failed capacity verification was hidden");
+    Check(FormatConsoleOutput(operation,
+        L"Type exactly 'DESTROY HPA PHYSICALDRIVE1' to continue: Erasure failed. Keep the drive offline.\n") ==
+        L"Erasure failed. Keep the drive offline.\n", "confirmation filtering discarded a same-line failure");
+    TaskResult diagnostics;
+    diagnostics.exitCode = 0;
+    diagnostics.display = L"Inspect ATA / HPA on PhysicalDrive1";
+    Check(FormatConsoleOutput(diagnostics, raw) == raw, "explicit ATA diagnostics were filtered");
+    diagnostics.directSource = true;
+    diagnostics.display = L"View concealed text file /notes.txt";
+    Check(FormatConsoleOutput(diagnostics, raw) == raw, "successful preview content was rewritten");
+    diagnostics.parseVaultList = true;
+    const auto files = FormatConsoleOutput(diagnostics,
+        L"FILE 12 /notes.txt\nStorage space: 2/2048 sectors allocated, 2046 sectors free (1047552 bytes).\nWARNING: keep this warning\n");
+    Check(files.find(L"/notes.txt") == std::wstring::npos && files.find(L"Free space: 1047552 bytes.") != std::wstring::npos &&
+        files.find(L"WARNING: keep this warning") != std::wstring::npos,
+        "file-list summary duplicated file names or lost capacity information or warnings");
+    operation.display = L"Disk workflow: Open";
+    operation.output = "NTH_PASSWORD_REJECTED\n";
+    const auto passwordFailure = FailureSummary(operation);
+    Check(passwordFailure.find(L"password") != std::wstring::npos && passwordFailure.find(L"damaged") != std::wstring::npos,
+        "password failure summary lost its ambiguity about damaged vault data");
+    operation.output.clear();
+    Check(FailureSummary(operation).find(L"Open vault failed") != std::wstring::npos, "popup did not name the failed operation");
+    Check(TaskTitle(L"Disk workflow: DetectDestroy") == L"Detect HPA size", "console exposed an internal action name");
+    Check(TaskTitle(L"Disk workflow: TripwireErase") == L"Processing vault", "task banner announced erasure before verification");
+    TaskResult tripwire;
+    tripwire.display = L"Disk workflow: TripwireErase";
+    tripwire.exitCode = 0;
+    tripwire.output = "[TripwireErase] Erasing complete reserved region\n";
+    Check(!TripwireErasureVerified(tripwire) &&
+        FormatConsoleOutput(tripwire, Utf8ToWide(tripwire.output)).find(L"erased and verified") == std::wstring::npos,
+        "unverified tripwire result claimed that contents were gone");
+    tripwire.output += "NTH_TRIPWIRE_ERASED\n";
+    Check(TripwireErasureVerified(tripwire) && FormatConsoleOutput(tripwire, Utf8ToWide(tripwire.output)) ==
+        L"Vault contents erased and verified.\r\n", "verified completion did not produce the final erase notice");
+    tripwire.exitCode = 1;
+    Check(FormatConsoleOutput(tripwire, Utf8ToWide(tripwire.output)).find(L"Concealment is incomplete") != std::wstring::npos,
+        "post-erase concealment failure was hidden");
+    tripwire.output = "NTH_TRIPWIRE_ERASED extra\nWrite failed\n";
+    Check(!TripwireErasureVerified(tripwire) && FormatConsoleOutput(tripwire, Utf8ToWide(tripwire.output)).find(L"incomplete") != std::wstring::npos,
+        "failed or malformed completion marker was accepted");
+    tripwire.output = "NTH_TRIPWIRE_ERASED\n";
+    tripwire.display = L"View concealed text file /notes.txt";
+    Check(!TripwireErasureVerified(tripwire), "file output supplied erasure verification");
+}
+
+bool destroyConfirmationAccepted{};
+int detectedDestroyCalls{};
+std::wstring detectedDestroyMessage;
+bool CaptureDestroyConfirmation(HWND, const wchar_t*, const std::wstring& message) {
+    detectedDestroyMessage = message;
+    return destroyConfirmationAccepted;
+}
+void CaptureDetectedDestroy(HWND) {
+    ++detectedDestroyCalls;
+    Check(g_guided.stage == 1 && g_guided.size == L"120" &&
+        g_guided.destroyTarget == std::wstring(64, L'A'), "confirmed destruction lost detected bounds");
+}
+
+void TestDestroyDetection(HWND parent) {
+    TaskResult plan;
+    plan.exitCode = 0;
+    plan.display = L"Disk workflow: DetectDestroy";
+    const auto target = std::wstring(64, L'A');
+    const auto output = L"NTH_DESTROY_SIZE_MIB 120\r\nNTH_DESTROY_TARGET " + target + L"\r\n";
+    const auto command = WorkflowCommand(L"DetectDestroy", L"1", L"", L"ATA-FIXTURE");
+    Check(command.find(L"-SizeMiB") == std::wstring::npos && command.find(L"-Confirmed") == std::wstring::npos,
+        "read-only detection requires a manual size or destructive approval");
+    for (const auto& bad : {std::wstring{}, std::wstring(L"NTH_DESTROY_SIZE_MIB 0\nNTH_DESTROY_TARGET ") + target,
+            std::wstring(L"NTH_DESTROY_SIZE_MIB 131072\nNTH_DESTROY_TARGET ") + target,
+            std::wstring(L"NTH_DESTROY_SIZE_MIB 120x\nNTH_DESTROY_TARGET ") + target,
+            std::wstring(L"NTH_DESTROY_SIZE_MIB 120\n"), output + L"NTH_DESTROY_SIZE_MIB 120\n",
+            output + L"NTH_DESTROY_TARGET " + target + L"\n",
+            std::wstring(L"NTH_DESTROY_SIZE_MIB 120\nNTH_DESTROY_TARGET xyz\n")}) {
+        g_guided = {GuidedFlow::DestroyAndExtend, 0, L"1", L"ATA-FIXTURE", L""};
+        Check(!CaptureDestroyPlan(plan, bad) && g_guided.size.empty() && g_guided.destroyTarget.empty(),
+            "invalid detection result authorized destruction");
+    }
+    g_guided = {GuidedFlow::DestroyAndExtend, 0, L"1", L"ATA-FIXTURE", L""};
+    auto failed = plan;
+    failed.exitCode = 1;
+    Check(!CaptureDestroyPlan(failed, output), "failed detection authorized destruction");
+    failed = plan;
+    failed.display = L"View concealed text file /test.txt";
+    Check(!CaptureDestroyPlan(failed, output), "file contents supplied a destruction target");
+    for (const bool accepted : {false, true}) {
+        g_guided = {GuidedFlow::DestroyAndExtend, 0, L"1", L"ATA-FIXTURE", L""};
+        SetText(g_size, L"512");
+        Check(CaptureDestroyPlan(plan, output) && g_guided.size == L"120", "creation size overrode destruction detection");
+        destroyConfirmationAccepted = accepted;
+        detectedDestroyCalls = 0;
+        ContinueGuided(parent, CaptureDestroyConfirmation, CaptureDetectedDestroy);
+        Check(detectedDestroyCalls == (accepted ? 1 : 0), "destruction did not respect confirmation/cancellation");
+        Check(detectedDestroyMessage.find(L"120 MiB") != std::wstring::npos &&
+            detectedDestroyMessage.find(L"PhysicalDrive1") != std::wstring::npos &&
+            detectedDestroyMessage.find(L"ATA-FIXTURE") != std::wstring::npos &&
+            detectedDestroyMessage.find(L"permanently deleted") != std::wstring::npos,
+            "confirmation omitted detected size, drive identity or permanent-deletion warning");
+        if (accepted) {
+            const auto erase = WorkflowCommand(L"Destroy", L"1", L"120", L"ATA-FIXTURE", {}, {}, {}, target);
+            Check(erase.find(L"-DestroyTarget") != std::wstring::npos && erase.find(target) != std::wstring::npos,
+                "confirmed command did not pin its detection target");
+        } else Check(g_guided.flow == GuidedFlow::None, "cancelled destruction retained a runnable flow");
+    }
+    ResetGuided();
+}
+
 HDROP MakeDrop(const std::vector<std::wstring>& files, POINT point, bool nonClient = false) {
     std::wstring names;
     for (const auto& file : files) { names += file; names.push_back(L'\0'); }
@@ -901,12 +1038,21 @@ void TestSensitiveBuffers() {
     nthmem::onWipedAllocation = nullptr;
 }
 
+int passwordWarningCount{};
+std::wstring passwordWarning;
+int WINAPI CapturePasswordWarning(HWND, LPCWSTR text, LPCWSTR, UINT) {
+    ++passwordWarningCount;
+    passwordWarning = text;
+    return IDOK;
+}
+
 void TestVaultPasswordDialogs(HWND parent) {
     for (const bool limited : {false, true}) {
         PasswordDialogState state{true};
         const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(true)), parent,
             PasswordDialogProcedure, reinterpret_cast<LPARAM>(&state));
         Check(dialog != nullptr, "vault creation dialog did not load");
+        SetDlgItemTextW(dialog, IDC_VAULT_PASSWORD, L"Sample vault password");
         RECT client{};
         GetClientRect(dialog, &client);
         for (const int id : {IDC_VAULT_MAX_ATTEMPTS, IDC_VAULT_ATTEMPT_WINDOW, IDC_VAULT_LOCKOUT_MINUTES}) {
@@ -943,16 +1089,58 @@ void TestVaultPasswordDialogs(HWND parent) {
             "creation arguments did not match the selected lockout mode");
     }
 
+    for (const bool previouslyEncrypted : {false, true}) {
+        PasswordDialogState plain{true};
+        plain.notify = CapturePasswordWarning;
+        const HWND blank = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(true)), parent,
+            PasswordDialogProcedure, reinterpret_cast<LPARAM>(&plain));
+        Check(blank != nullptr, "blank-password creation dialog did not load");
+        if (previouslyEncrypted) {
+            SetDlgItemTextW(blank, IDC_VAULT_PASSWORD, L"Sample vault password");
+            SetDlgItemTextW(blank, IDC_VAULT_MAX_ATTEMPTS, L"3");
+            SetDlgItemTextW(blank, IDC_VAULT_ATTEMPT_WINDOW, L"10");
+            SetDlgItemTextW(blank, IDC_VAULT_LOCKOUT_MINUTES, L"5");
+            SetDlgItemTextW(blank, IDC_VAULT_PASSWORD, L"");
+        }
+        for (const int id : {IDC_VAULT_MAX_ATTEMPTS, IDC_VAULT_ATTEMPT_WINDOW, IDC_VAULT_LOCKOUT_MINUTES})
+            Check(IsWindowEnabled(GetDlgItem(blank, id)), "password lockout settings should remain available for creation");
+        passwordWarningCount = 0;
+        SendMessageW(blank, WM_COMMAND, IDOK, 0);
+        Check(!plain.legacyNoPassword && plain.password.empty() && passwordWarningCount == 1 &&
+            passwordWarning.find(L"12") != std::wstring::npos && IsWindow(blank),
+            "blank creation was accepted or did not explain the password requirement");
+        DestroyWindow(blank);
+    }
+    ClearVaultPassword();
+
     PasswordDialogState unlock{};
     const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(false)), parent,
         PasswordDialogProcedure, reinterpret_cast<LPARAM>(&unlock));
     Check(dialog && GetDlgItem(dialog, IDC_VAULT_PASSWORD) && !GetDlgItem(dialog, IDC_VAULT_MAX_ATTEMPTS) &&
           !GetDlgItem(dialog, IDC_VAULT_ATTEMPT_WINDOW) &&
           !GetDlgItem(dialog, IDC_VAULT_LOCKOUT_MINUTES), "unlock dialog did not load its password-only layout");
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    Check(unlock.legacyNoPassword && unlock.password.empty(), "existing unencrypted vaults lost blank-password access");
+    g_legacyNoPassword = unlock.legacyNoPassword;
+    Check(PasswordLineInput() == "\n", "legacy access did not send an explicit blank password line");
+    ClearVaultPassword();
     DestroyWindow(dialog);
 }
 
-void TestTripwireDemoDialog(HWND parent) {
+int tripwireWarningAnswer = IDNO;
+int tripwireWarnings{};
+int WINAPI CaptureTripwireWarning(HWND, LPCWSTR text, LPCWSTR, UINT flags) {
+    ++tripwireWarnings;
+    const std::wstring warning(text);
+    Check((flags & MB_TYPEMASK) == MB_YESNO && (flags & MB_DEFMASK) == MB_DEFBUTTON2 &&
+          (flags & MB_ICONMASK) == MB_ICONWARNING, "destructive creation warning must default to No");
+    for (const auto* phrase : {L"ALL contents", L"Previewing/editing", L"exporting a copy", L"exporting the whole vault", L"no further confirmation"})
+        Check(warning.find(phrase) != std::wstring::npos, "creation warning omitted a destructive consequence or trigger");
+    return tripwireWarningAnswer;
+}
+bool CaptureTripwireConfirmation(HWND owner) { return ConfirmDestructiveTripwire(owner, CaptureTripwireWarning); }
+
+void TestVaultTripwireActions(HWND parent) {
     RECT importBounds{}, baitBounds{};
     GetWindowRect(GetDlgItem(g_pages[0], ID_IMPORT), &importBounds);
     Check(GetWindowRect(GetDlgItem(g_pages[0], ID_CREATE_TRIPWIRE), &baitBounds) &&
@@ -961,26 +1149,82 @@ void TestTripwireDemoDialog(HWND parent) {
     TaskResult trigger;
     trigger.directSource = true;
     trigger.exitCode = 72;
-    trigger.output = "Other diagnostic\r\nNTH_TRIPWIRE_LOCK 5\r\n";
-    Check(TripwireTriggerMinutes(trigger) == 5, "valid tripwire event was ignored");
+    trigger.output = "Other diagnostic\r\nNTH_TRIPWIRE_ERASE\r\n";
+    Check(TripwireTriggered(trigger), "valid tripwire event was ignored");
     trigger.exitCode = 1;
-    Check(TripwireTriggerMinutes(trigger) == 0, "generic failure was accepted as a tripwire event");
-    const auto command = WorkflowCommand(L"Close", L"1", L"64", L"ATA-FIXTURE", {}, {}, 5, std::wstring(64, L'A'));
-    Check(command.find(L"-TripwireMinutes") != std::wstring::npos && command.find(L"-TripwireTarget") != std::wstring::npos,
-        "the close workflow did not persist the tripwire cooldown");
-    for (const int action : {IDOK, IDC_TRIPWIRE_SIMULATE}) {
-        TripwireDemo demo;
-        const HWND dialog = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DEMO), parent,
-            TripwireDemoProcedure, reinterpret_cast<LPARAM>(&demo));
-        Check(dialog && GetDlgItem(dialog, IDOK) && GetDlgItem(dialog, IDC_TRIPWIRE_SIMULATE),
-            "tripwire demo dialog or actions did not load");
-        SetDlgItemTextW(dialog, IDC_TRIPWIRE_IMAGE, L"C:\\Test Images\\demo.nth");
-        if (action == IDOK) SetDlgItemTextW(dialog, IDC_TRIPWIRE_SOURCE, L"C:\\Test Images\\bait.txt");
-        SendMessageW(dialog, WM_COMMAND, action, 0);
-        Check(demo.image == L"C:\\Test Images\\demo.nth" && demo.vaultPath == L"/my-bait.txt" &&
-              demo.source.empty() == (action == IDC_TRIPWIRE_SIMULATE), "tripwire demo captured incorrect inputs");
-        DestroyWindow(dialog);
+    Check(!TripwireTriggered(trigger), "generic failure was accepted as a tripwire event");
+    trigger.exitCode = 72;
+    trigger.directSource = false;
+    Check(!TripwireTriggered(trigger), "an unrelated process supplied a destructive event");
+    trigger.directSource = true;
+    for (const auto* invalid : {"NTH_TRIPWIRE_LOCK 5\n", "path=/NTH_TRIPWIRE_ERASE\n", "NTH_TRIPWIRE_ERASE extra\n"}) {
+        trigger.output = invalid;
+        Check(!TripwireTriggered(trigger), "a legacy or partial marker requested destruction");
     }
+    const auto command = WorkflowCommand(L"TripwireErase", L"1", L"64", L"ATA-FIXTURE", {}, {}, std::wstring(64, L'A'));
+    Check(command.find(L"TripwireErase") != std::wstring::npos && command.find(L"-TripwireTarget") != std::wstring::npos &&
+          command.find(L"-Confirmed") != std::wstring::npos && command.find(L"-PasswordStdin") != std::wstring::npos &&
+          command.find(L"-TripwireMinutes") == std::wstring::npos,
+        "the destructive workflow did not pin its target, authenticate recovery or remove the timer");
+    TaskResult pending;
+    pending.exitCode = 1; pending.display = L"Disk workflow: Open";
+    pending.output = "NTH_TRIPWIRE_ERASE_PENDING\nNTH_VAULT_SIZE_MIB 64\nNTH_SESSION_TARGET " + std::string(64, 'A') + "\n";
+    g_guided = {GuidedFlow::OpenHidden, 1, L"3", L"ATA-FIXTURE", L""};
+    Check(CapturePendingTripwire(pending, Utf8ToWide(pending.output)) && !g_direct && g_tripwireErasePending &&
+          g_directDisk == L"3" && g_directSize == L"64" && g_tripwireEraseTarget == std::wstring(64, L'A'),
+          "a fresh installation did not capture the disk-marked recovery target without opening files");
+    pending.display = kOpenText;
+    Check(!CapturePendingTripwire(pending, Utf8ToWide(pending.output)), "file output supplied a pending recovery target");
+    g_tripwireErasePending = g_closePending = false;
+    g_tripwireEraseTarget.clear(); ResetGuided();
+    const bool oldDirect = g_direct;
+    struct Unavailable { bool direct, unencrypted, closing, stale, busy; };
+    for (const auto state : {Unavailable{false,false,false,false,false}, Unavailable{true,true,false,false,false},
+            Unavailable{true,false,true,false,false}, Unavailable{true,false,false,true,false}, Unavailable{true,false,false,false,true}}) {
+        g_direct=state.direct; g_legacyNoPassword=state.unencrypted; g_closePending=state.closing;
+        g_sessionStale=state.stale; g_busy=state.busy;
+        RefreshControlAvailability();
+        Check(!IsActionAvailable(ID_CREATE_TRIPWIRE) && !IsWindowEnabled(GetDlgItem(g_pages[0], ID_CREATE_TRIPWIRE)),
+            "tripwire button enabled without a usable encrypted vault");
+        tripwireWarnings=0; renameArguments.clear();
+        HandleCommand(parent, ID_CREATE_TRIPWIRE, CaptureRename, CaptureReplacement, CaptureImportFile, CaptureTripwireConfirmation);
+        Check(tripwireWarnings == 0 && renameArguments.empty(), "disabled tripwire action opened a dialog or created a file");
+    }
+    g_busy=g_closePending=g_sessionStale=false;
+    g_direct = true; g_legacyNoPassword = false; g_currentTab = 0;
+    RefreshControlAvailability();
+    Check(IsWindowEnabled(GetDlgItem(g_pages[0], ID_CREATE_TRIPWIRE)), "tripwire button disabled in an open encrypted vault");
+    PopulateVaultList(L"DIR 0 /destination\n");
+    SelectVaultRow(0);
+    importFileSelection.reset(); importPickerCalls = 0;
+    for (const int answer : {IDNO, IDYES}) {
+        tripwireWarningAnswer = answer; tripwireWarnings = 0; renameArguments.clear();
+        HandleCommand(parent, ID_CREATE_TRIPWIRE, CaptureRename, CaptureReplacement, CaptureImportFile, CaptureTripwireConfirmation);
+        Check(tripwireWarnings == 1, "creation did not present the destructive warning");
+        Check(answer == IDNO ? renameArguments.empty() :
+            renameArguments == std::vector<std::wstring>{L"create-erase-tripwire", L"/destination/Tripwire.txt"},
+            "declining created bait, or accepting did not create destructive bait in the selected directory");
+        Check(importPickerCalls == 0, "generated tripwire creation opened an import picker");
+    }
+    PopulateVaultList(L"DIR 0 /destination\nFILE 1 /destination/Tripwire.txt\nDIR 0 /destination/Tripwire (2).txt\n"
+                      L"FILE 1 /destination/Tripwire (4).txt\nFILE 1 /Tripwire.txt\n");
+    SelectVaultRow(0);
+    Check(NewVaultTripwirePath() == L"/destination/Tripwire (3).txt", "generated naming collided with an existing file/folder");
+    HandleCommand(parent, ID_CREATE_TRIPWIRE, CaptureRename, CaptureReplacement, CaptureImportFile, CaptureTripwireConfirmation);
+    Check(renameArguments == std::vector<std::wstring>{L"create-erase-tripwire", L"/destination/Tripwire (3).txt"},
+          "generated creation did not use the collision-free destination");
+    SelectVaultRow(-1);
+    Check(NewVaultTripwirePath() == L"/Tripwire (2).txt", "generated naming did not use the root when nothing was selected");
+    g_tripwireErasePending = true; g_closePending = true; g_direct = false;
+    Check(!IsActionAvailable(ID_OPEN_HIDDEN) && !IsActionAvailable(ID_CREATE_TRIPWIRE) && IsActionAvailable(ID_SAVE_AND_HIDE),
+        "pending erasure allowed reopening/creation or disabled recovery");
+    g_guided = {GuidedFlow::TripwireErase, 1, L"1", L"ATA-FIXTURE", L"64"};
+    ContinueGuided(parent);
+    Check(!g_direct && !g_tripwireErasePending && !g_closePending && g_tripwireEraseTarget.empty() &&
+          GetText(g_status).find(L"erased and verified") != std::wstring::npos,
+          "successful tripwire erasure retained a session or reported only concealment");
+    g_direct = oldDirect;
+    ClearVaultUi();
 }
 
 void TestTextEditor(HWND parent) {
@@ -1111,6 +1355,8 @@ void CheckVaultButtons(bool prepare, bool open, bool close, bool files) {
     for (int id : {ID_VERIFY_VAULT, ID_PREVIEW_TEXT, ID_MKDIR, ID_IMPORT,
                    ID_EXPORT, ID_EXPORT_ZIP, ID_RENAME, ID_DELETE})
         Check(enabled(id) == files, "file action button does not match session state");
+    Check(enabled(ID_CREATE_TRIPWIRE) == (files && !g_legacyNoPassword && !g_tripwireErasePending),
+        "tripwire button does not match encrypted session availability");
 }
 
 int closeNoticeCount{};
@@ -1139,7 +1385,7 @@ void TestExitGuard(HWND parent) {
         for (int attempt = 0; attempt < 2; ++attempt) RequestAppClose(parent, CaptureCloseNotice);
         Check(IsWindow(parent) && IsWindow(g_vaultList) && closeNoticeCount == 2,
             "acknowledging the close warning allowed an unsafe exit");
-        Check(closeNotice.find(state.busy ? L"Wait for the current operation" : L"Close & conceal HPA") != std::wstring::npos,
+        Check(closeNotice.find(state.busy ? L"Wait for the current operation" : L"Close & hide vault") != std::wstring::npos,
             "close warning does not explain the next step");
         Check(g_busy == state.busy && g_direct == state.direct && g_closePending == state.pending &&
             g_sessionStale == state.stale && g_reconnectPending == state.reconnect,
@@ -1161,18 +1407,20 @@ int main() {
         0, 0, 1235, 985, nullptr, nullptr, g_instance, nullptr);
     try {
         Check(parent != nullptr, "hidden test window creation failed");
+        TestConsoleCopy();
         TestSensitiveBuffers();
         CheckVaultButtons(true, true, false, false);
         TestExitGuard(parent);
         TestWindowLayout(parent);
         TestIdleSessionRecovery();
         TestVaultPasswordDialogs(parent);
-        TestTripwireDemoDialog(parent);
-        std::cout << "TRIPWIRE DEMO DIALOG TESTS PASSED - create and simulation inputs\n";
+        TestVaultTripwireActions(parent);
+        std::cout << "VAULT TRIPWIRE ACTION TESTS PASSED - encrypted-session gating, confirmation, generation and recovery\n";
         std::cout << "VAULT PASSWORD DIALOG TESTS PASSED - visible creation fields, blank and configured settings, password cleanup and unlock layout\n";
         TestTextEditor(parent);
         std::cout << "PLAINTEXT BUFFER CLEANUP TESTS PASSED - allocations zeroed before release, growth, short strings, shortened tails, task lifetimes, stack buffers and native editor destruction\n";
         TestDiskDropdown(parent);
+        TestDestroyDetection(parent);
         Check(g_size && IsWindowEnabled(g_size), "creation size should initially be editable");
         TaskResult opened;
         opened.exitCode = 0;
@@ -1198,11 +1446,14 @@ int main() {
             Check(!IsWindowEnabled(g_size), "file operation completion unlocked size");
 
             // A failed concealment must retain the size lock for a retry.
+            g_guided = {GuidedFlow::SaveAndHide, 1, L"1", L"ATA-FIXTURE", L"150"};
             g_closePending = true;
             SetDirectMode(false);
             SetBusy(false, L"Close incomplete");
-            CheckVaultButtons(false, true, true, false);
+            CheckVaultButtons(false, false, true, false);
             Check(!IsWindowEnabled(g_size), "failed Close unlocked size");
+            HandleCommand(parent, ID_OPEN_HIDDEN); // Even a synthetic click must be ignored.
+            Check(g_guided.flow == GuidedFlow::SaveAndHide, "pending Close allowed a new Open workflow");
             g_guided = {GuidedFlow::SaveAndHide, 1, L"1", L"ATA-FIXTURE", L"150"};
             ContinueGuided(parent); // Successful Close finalization; no backend.
             CheckVaultButtons(true, true, false, false);
@@ -1220,6 +1471,21 @@ int main() {
             Check(g_guided.size == L"512" && GetText(g_size) == L"512", "invalid result changed session bounds");
         }
         const auto* marker = L"NTH_VAULT_SIZE_MIB 150\n";
+        TaskResult recovery;
+        recovery.exitCode = 1;
+        recovery.display = L"Disk workflow: Open";
+        recovery.output = "NTH_OPEN_RECOVERY_REQUIRED\nNTH_VAULT_SIZE_MIB 150\n";
+        g_guided = {GuidedFlow::OpenHidden, 1, L"6", L"ATA-FIXTURE", L""};
+        Check(CaptureFailedOpenRecovery(recovery, Utf8ToWide(recovery.output)), "failed Open did not capture recovery state");
+        CheckVaultButtons(false, false, true, false);
+        Check(g_directDisk == L"6" && g_directSize == L"150" && !g_direct, "Open recovery lost its target or claimed an open vault");
+        recovery.output = "NTH_OPEN_RESTORED\nNTH_OPEN_RESTORED_ONLINE\n";
+        Check(CaptureFailedOpenRecovery(recovery, Utf8ToWide(recovery.output)), "restored Open did not clear recovery state");
+        CheckVaultButtons(true, true, false, false);
+        Check(GetText(g_locationLabel).find(L"normal volume online") != std::wstring::npos, "restored Open retained an offline warning");
+        recovery.display = L"View concealed text file /notes.txt";
+        Check(!CaptureFailedOpenRecovery(recovery, Utf8ToWide(recovery.output)), "file content changed Open recovery state");
+        ResetGuided();
         TaskResult failed = opened;
         failed.exitCode = 1;
         Check(!CaptureOpenVaultSize(failed, marker), "failed workflow changed size");
@@ -1231,7 +1497,7 @@ int main() {
 
         const std::wstring workflowOutput = L"VERIFY PASS\r\nNTH_VAULT_SIZE_MIB 150\r\nNTH_VAULT_DESTROYED\nDone";
         Check(FormatConsoleOutput(opened, workflowOutput) ==
-            L"VERIFY PASS\r\nHPA size: 150 MiB\r\nHPA storage erased\nDone", "console protocol labels were not formatted");
+            L"Vault verified.\r\nHPA size: 150 MiB\r\nVault erased\nDone", "console protocol labels were not formatted");
         Check(workflowOutput.find(L"NTH_VAULT_SIZE_MIB") != std::wstring::npos, "console formatting modified protocol data");
         const std::wstring userText = L"vault\r\nNTH_VAULT_SIZE_MIB 150\nNTH_VAULT_DESTROYED";
         Check(FormatConsoleOutput(preview, userText) == userText, "console wording changed a user's text preview");
@@ -1287,7 +1553,7 @@ int main() {
         SelectVaultRow(0);
         g_selectionAfterRefresh = L"/secret/test.txt";
         EndStaleDirectSession(true);
-        Check(GetText(g_status).find(L"committed result") != std::wstring::npos &&
+        Check(GetText(g_status).find(L"changes were saved") != std::wstring::npos &&
             GetText(g_locationLabel).find(L"still be exposed") != std::wstring::npos,
             "interrupted write did not explain uncertain commit and exposure");
         Check(!g_direct && g_sessionStale, "failed source kept claiming direct editing");

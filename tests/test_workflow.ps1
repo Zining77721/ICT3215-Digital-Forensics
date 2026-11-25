@@ -11,17 +11,24 @@ function Get-UnlockTime {
 }
 
 function Reset-Fixture {
+    $script:VaultPassword = 'Fixture vault password'
+    $script:LegacyNoPassword = $false
     $script:fixtureUnlockTime = 0
     $script:events = [System.Collections.Generic.List[string]]::new()
     $script:native = [UInt64](60GB)
     $script:current = $script:native
     $script:persistentBoundary = $script:native
     $script:persistentWrites = 0
+    $script:requireOpenHint = $false
     if (Test-Path -LiteralPath $script:policyFile) { Remove-Item -LiteralPath $script:policyFile -Force }
+    $hintFile = Get-OpenHintPath 'ATA-FIXTURE'
+    if (Test-Path -LiteralPath $hintFile) { Remove-Item -LiteralPath $hintFile -Force }
     $unlockFile = Get-UnlockPolicyPath 'ATA-FIXTURE'
     if (Test-Path -LiteralPath $unlockFile) { Remove-Item -LiteralPath $unlockFile -Force }
     $tripwireFile = $script:policyFile -replace '\.json$', '-tripwire.json'
     if (Test-Path -LiteralPath $tripwireFile) { Remove-Item -LiteralPath $tripwireFile -Force }
+    $eraseFile = $script:policyFile -replace '\.json$', '-tripwire-erase.json'
+    if (Test-Path -LiteralPath $eraseFile) { Remove-Item -LiteralPath $eraseFile -Force }
     $script:disk = [pscustomobject]@{ Number=1; IsBoot=$false; IsSystem=$false; IsReadOnly=$false;
         IsOffline=$false; BusType='USB'; LogicalSectorSize=512; PartitionStyle='MBR'; UniqueId='fixture'; Size=$script:native }
     $script:part = [pscustomobject]@{ PartitionNumber=1; IsBoot=$false; IsSystem=$false; IsActive=$false;
@@ -44,8 +51,10 @@ function Reset-Fixture {
     $script:manualTicks = 0
     $script:manualDiskNumber = 6
     $script:zeroChanged = $false
+    $script:missingHeader = $false
     $script:stateCalls = 0
     $script:changeCapacityAt = 9999
+    $script:diskMarker = $false
 }
 
 function Invoke-NthBackend {
@@ -57,6 +66,7 @@ function Invoke-NthBackend {
         if ([int]$Arguments[2] -ne $script:disk.Number) { throw 'Disk number no longer available' }
         if ($script:cycleCount -and $script:cycleSupported -and $script:cycleWrongSerial) { throw 'ATA serial mismatch on returned drive' }
         if ($Arguments[-1] -ne 'ATA-FIXTURE') { throw 'serial mismatch' }
+        if ($script:diskMarker -and $script:current -eq $script:native) { Write-Output 'NTH_TRIPWIRE_REGION_MIB 512' }
         return "NTH_STATE $($script:native/512) $($script:current/512)"
     }
     if ($Arguments -contains '--cycle-usb') {
@@ -77,8 +87,15 @@ function Invoke-NthBackend {
         if ($script:cycleWrongIdentity) { $script:disk.UniqueId='replacement-device' }
         if (!$script:cycleAcceptedNoRefresh) { $script:failAt='' }
     }
-    if ($Arguments -contains '--restore-native') { $script:current = $script:native }
+    if ($Arguments -contains '--restore-native') {
+        if ($script:requireOpenHint) {
+            $hint = Read-OpenHint 'ATA-FIXTURE' 'fixture' $script:native
+            Assert-True ($hint -and $hint.HiddenMiB -eq 120) 'Open exposed capacity without first saving its detected size'
+        }
+        $script:current = $script:native
+    }
     if ($Arguments -contains '--create-hpa' -or $Arguments -contains '--conceal-session') {
+        if ($script:failAt -eq 'conceal') { throw 'simulated concealment failure' }
         $position = [array]::IndexOf($Arguments, '--size-mib')
         $script:current = $script:native - ([UInt64]$Arguments[$position + 1] * 1MB)
         $script:events.Add('conceal-ata')
@@ -107,16 +124,37 @@ function Invoke-NthBackend {
         if ($script:failAt -ne 'stale') { $script:disk.Size = $script:current }
     }
     if ($Arguments -contains '--destroy-hpa') {
+        Assert-True $script:disk.IsOffline 'Erasure attempted while disk online'
+        Assert-True ($InputText -ceq "DESTROY HPA PHYSICALDRIVE$($script:disk.Number)") 'Erasure confirmation did not match the selected disk'
         if ($script:failAt -eq 'zero') { throw 'simulated zero verification failure' }
         $script:events.Add('zero-verified')
+        $script:diskMarker = $false
+    }
+    if ($Store -and $Arguments -contains 'erase-tripwire') {
+        Assert-True $script:disk.IsOffline 'Marked erasure attempted while disk online'
+        Assert-True $script:diskMarker 'Recovery attempted without the disk marker'
+        if ($script:failAt -eq 'zero') { throw 'simulated zero verification failure' }
+        $script:events.Add('zero-verified')
+        $script:diskMarker = $false
     }
     if ($Arguments -contains '--verify-zero-hpa') {
+        Assert-True ($script:disk.IsOffline -and $script:current -eq $script:native) 'Zero verification requires the offline native range'
         $script:events.Add('zero-read-only')
         if ($script:zeroChanged) { throw 'Erased range changed; zero verification failed' }
     }
     if ($Store -and $Arguments -contains 'create') { $script:events.Add('create-direct') }
     if ($Store -and ($Arguments -contains 'verify' -or $Arguments -contains 'verify-for-close')) {
         $script:events.Add('verify-direct')
+        if ($script:missingHeader) {
+            $failure = [InvalidOperationException]::new('No valid vault header found.')
+            $failure.Data['VaultHeaderMissing'] = $true
+            throw $failure
+        }
+        if ($script:diskMarker) {
+            $failure = [InvalidOperationException]::new('Disk is marked for tripwire erasure')
+            $failure.Data['TripwirePending'] = $true
+            throw $failure
+        }
         if ($script:failAt -eq 'verify') { throw 'simulated filesystem verification failure' }
         if ($script:failAt -eq 'password') {
             $failure = [InvalidOperationException]::new('simulated password rejection')
@@ -206,6 +244,22 @@ function Run-Workflow([string]$Action,[UInt64]$Size=512,[bool]$Wait=$false) {
 }
 
 Reset-Fixture
+$script:LegacyNoPassword = $true
+$script:VaultPassword = ''
+Expect-Failure { Run-Workflow 'Create' } 'creation requires an encryption password'
+Expect-Failure { Invoke-VaultWorkflow Create 1 512 'ATA-FIXTURE' $true $false '' 2 5 } 'creation requires an encryption password'
+$script:LegacyNoPassword = $false
+Expect-Failure { Run-Workflow 'Create' } 'creation requires an encryption password'
+Assert-True ($script:events.Count -eq 0) 'Missing creation password reached disk queries or changes'
+$script:LegacyNoPassword = $true
+$script:current = $script:native - 512MB
+Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 512 'Hidden'
+Run-Workflow 'Open' 0
+Assert-True ($script:events.Contains('verify-direct') -and $script:disk.IsOffline) 'Unencrypted Close/Open lifecycle failed'
+Run-Workflow 'Close'
+$script:LegacyNoPassword = $false
+
+Reset-Fixture
 Invoke-VaultWorkflow Create 1 512 'ATA-FIXTURE' $true $false '' 2 5
 Run-Workflow 'Close'
 $unlockFile = Get-UnlockPolicyPath 'ATA-FIXTURE'
@@ -270,18 +324,120 @@ $script:failAt = 'password'
 Assert-True (!(Test-Path -LiteralPath $unlockFile)) 'Blank settings created a lockout policy'
 
 Reset-Fixture
-$script:fixtureUnlockTime = 1800000000
 Run-Workflow 'Create'
 $target = Get-SessionTarget 'fixture' $script:native 512
-Expect-Failure { Invoke-VaultWorkflow Close 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 5 ('A' * 64) } 'original exposed vault'
-Invoke-VaultWorkflow Close 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 5 $target
-Assert-True ($script:current -eq $script:native-512MB -and !$script:events.Contains('zero-verified')) 'Tripwire should conceal without erasing'
+$eraseFile = $script:policyFile -replace '\.json$', '-tripwire-erase.json'
+$script:diskMarker = $true
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 ('A' * 64) } 'original exposed vault'
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $false $false '' 0 0 0 $target } 'explicit confirmation'
+Assert-True (!$script:events.Contains('zero-verified') -and !(Test-Path -LiteralPath $eraseFile)) 'Invalid target or unapproved erasure changed storage'
+$script:disk.IsOffline = $false
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target } 'original exposed vault'
+$script:disk.IsOffline = $true
+$partitionSize = $script:part.Size
 $script:events.Clear()
-Expect-Failure { Run-Workflow 'Open' } 'tripwire cooldown'
-Assert-True (!($script:events -like 'backend:--restore-native*') -and !$script:events.Contains('verify-direct')) 'Tripwire cooldown allowed exposure'
-$script:fixtureUnlockTime += 300
+Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target
+Assert-True ($script:events.Contains('zero-verified') -and $script:events.IndexOf('zero-verified') -lt $script:events.IndexOf('conceal-ata')) 'Tripwire did not erase and verify before concealment'
+Assert-True ($script:current -eq $script:native-512MB -and !$script:disk.IsOffline -and $script:part.Size -eq $partitionSize) 'Tripwire did not retain the HPA boundary and original partition'
+Assert-True (!$script:events.Contains('verify-direct') -and !$script:events.Contains('persist-native') -and !(Test-Path -LiteralPath $eraseFile)) 'Tripwire verified a destroyed filesystem, reclaimed capacity or retained a completed checkpoint'
+
+Reset-Fixture
+Run-Workflow 'Create'
+$script:failAt = 'zero'
+$script:diskMarker = $true
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target } 'zero verification failure'
+Assert-True ($script:disk.IsOffline -and (Get-Content -LiteralPath $eraseFile -Raw | ConvertFrom-Json).Stage -eq 'Erasing') 'Failed erasure did not preserve its checkpoint offline'
+$script:events.Clear()
+Expect-Failure { Run-Workflow 'Open' } 'Tripwire erasure is pending'
+Assert-True (!($script:events -like 'backend:--restore-native*') -and !$script:events.Contains('verify-direct')) 'Pending erasure allowed reopening'
+$script:failAt = ''
+# Model a power reset that re-applied the saved HPA boundary after a partial erase.
+$script:current = $script:native - 512MB
+Run-Workflow 'Close'
+Assert-True ($script:events.Contains('zero-verified') -and !(Test-Path -LiteralPath $eraseFile)) 'Close retry did not complete interrupted erasure'
+
+Reset-Fixture
+Run-Workflow 'Create'
+Run-Workflow 'Close'
 Run-Workflow 'Open'
-Assert-True ($script:events.Contains('verify-direct')) 'Expired tripwire cooldown blocked legitimate opening'
+$script:failAt = 'conceal'
+$script:diskMarker = $true
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target } 'concealment failure'
+Assert-True ((Get-Content -LiteralPath $eraseFile -Raw | ConvertFrom-Json).Stage -eq 'Erased' -and $script:disk.IsOffline) 'Concealment failure lost the verified erasure checkpoint'
+$script:events.Clear()
+$script:failAt = ''
+$script:zeroChanged = $true
+Expect-Failure { Run-Workflow 'Close' } 'Erased range changed'
+Assert-True (!$script:events.Contains('zero-verified') -and $script:disk.IsOffline) 'Retry silently erased changed data'
+$script:zeroChanged = $false
+Run-Workflow 'Close'
+Assert-True ($script:events.Contains('zero-read-only') -and !$script:events.Contains('zero-verified') -and $script:events.Contains('session-hidden')) 'Completed erasure was repeated or persistent concealment was lost'
+Assert-True (!(Test-Path -LiteralPath $eraseFile)) 'Successful recovery did not clear the checkpoint'
+
+Reset-Fixture
+Run-Workflow 'Create'
+$script:events.Clear()
+$script:changeIdentityAt = $script:diskCalls + 2
+$script:diskMarker = $true
+Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target } 'identity changed'
+Assert-True (!$script:events.Contains('zero-verified')) 'A replacement device was erased'
+Write-Host 'TRIPWIRE ERASURE TESTS PASSED - guarded target, verified erase, retained HPA, interrupted erase and concealment recovery'
+
+# Reopening the erased reservation must restore the original boundary and online state.
+Reset-Fixture
+Run-Workflow 'Create'
+Run-Workflow 'Close'
+$script:missingHeader = $true
+$script:events.Clear()
+$openOutput = [System.Collections.Generic.List[string]]::new()
+Expect-Failure { Run-Workflow 'Open' 0 6>&1 | ForEach-Object { $openOutput.Add("$_") } } 'No valid vault header'
+Assert-True (($openOutput -join "`n") -match '(?m)^NTH_OPEN_RESTORED\r?$') 'Failed Open did not report restored concealment'
+Assert-True (!$script:disk.IsOffline -and $script:current -eq $script:native-512MB -and $script:disk.Size -eq $script:current) 'Missing header stranded the normal volume offline or exposed'
+Assert-True (!(Test-Path -LiteralPath (Get-OpenHintPath 'ATA-FIXTURE'))) 'Restored boundary retained an interrupted Open hint'
+Assert-True (!$script:events.Contains('zero-verified') -and !$script:events.Contains('create-direct') -and !$script:events.Contains('persist-hidden')) 'Failed Open erased, recreated or rewrote the persistent HPA'
+
+# Failed restoration blocks Open until Close recovers; old exposed/erased states recover too.
+Reset-Fixture
+Run-Workflow 'Create'
+Run-Workflow 'Close'
+$script:missingHeader = $true
+$script:failAt = 'conceal'
+$openOutput.Clear()
+Expect-Failure { Run-Workflow 'Open' 0 6>&1 | ForEach-Object { $openOutput.Add("$_") } } 'No valid vault header'
+Assert-True ($script:disk.IsOffline -and ($openOutput -join "`n") -match '(?m)^NTH_OPEN_RECOVERY_REQUIRED\r?$') 'Failed restoration was not left offline for recovery'
+$script:failAt = ''
+$script:zeroChanged = $true
+$script:events.Clear()
+Expect-Failure { Run-Workflow 'Close' } 'zero verification failed'
+Assert-True ($script:disk.IsOffline -and !$script:events.Contains('session-hidden')) 'Nonzero headerless data bypassed verification during Close'
+$script:zeroChanged = $false
+Run-Workflow 'Close'
+Assert-True (!$script:disk.IsOffline -and $script:events.Contains('zero-read-only') -and $script:events.Contains('session-hidden')) 'Close did not recover the erased reservation'
+Assert-True (!$script:events.Contains('zero-verified') -and !$script:events.Contains('create-direct')) 'Recovery changed erased vault contents'
+Write-Host 'ERASED VAULT REOPEN TESTS PASSED - restored boundary and online state, failed restoration, read-only Close recovery'
+
+# A different installation has no local receipts, but discovers the anchor on disk.
+foreach ($concealed in @($false,$true)) {
+    Reset-Fixture
+    Run-Workflow 'Create'
+    Remove-Item -LiteralPath $script:policyFile -ErrorAction SilentlyContinue
+    $script:diskMarker = $true
+    $script:disk.IsOffline = $false
+    if ($concealed) {
+        $script:current = $script:native - 512MB
+        $script:disk.Size = $script:current
+        $script:persistentBoundary = $script:current
+    }
+    $script:events.Clear()
+    Expect-Failure { Run-Workflow 'Open' } 'marked for tripwire erasure'
+    Assert-True ($script:disk.IsOffline -and (Test-Path -LiteralPath $eraseFile) -and
+        !$script:events.Contains('zero-verified')) 'A fresh installation opened or erased a disk-marked vault during Open'
+    $script:events.Clear()
+    Run-Workflow 'Close'
+    Assert-True ($script:events.Contains('zero-verified') -and !$script:diskMarker -and
+        !(Test-Path -LiteralPath $eraseFile)) 'A fresh installation could not finish authenticated marker recovery'
+}
+Write-Host 'PORTABLE TRIPWIRE WORKFLOW TEST PASSED - no local receipt, exposed/concealed capacity, discovery, blocked Open and recovery'
 
 Reset-Fixture
 Run-Workflow 'Plan'
@@ -392,12 +548,117 @@ Run-Workflow 'Close' 150
 Assert-True ($script:current -eq $script:native-150MB) 'Close did not preserve the detected boundary'
 Assert-True (!$script:events.Contains('persist-hidden')) 'Detected Open/Close rewrote the saved persistent boundary'
 
+# Destruction preflight is read-only, ignores the creation field, and returns a
+# target bound to identity/capacity/size for confirmation before any erase.
+foreach ($source in @('active','saved','reclaim','tripwire')) {
+    Reset-Fixture
+    switch ($source) {
+        'active' { $script:current = $script:native - 120MB }
+        'saved' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 120 'Hidden' $true }
+        'reclaim' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 0 'Native' $false 120 }
+        'tripwire' {
+            $erasePath = $script:policyFile -replace '\.json$', '-tripwire-erase.json'
+            Write-AtomicJson $erasePath ([ordered]@{ Version=1; SizeMiB=120;
+                Target=(Get-SessionTarget 'fixture' $script:native 120); Stage='Erasing' })
+        }
+    }
+    $plan = @(Invoke-VaultWorkflow DetectDestroy 1 0 'ATA-FIXTURE' $false 6>&1)
+    $expected = Get-SessionTarget 'fixture' $script:native 120
+    Assert-True (($plan -join "`n") -match '(?m)^NTH_DESTROY_SIZE_MIB 120\r?$') "Preflight lost size: $source"
+    Assert-True (($plan -join "`n") -match "(?m)^NTH_DESTROY_TARGET $expected\r?$") "Preflight lost target: $source"
+    Assert-True (@($script:events | Where-Object { $_ -notlike 'backend:--disk-state*' }).Count -eq 0) "Preflight changed the disk: $source"
+}
+foreach ($invalid in @('missing','hint-only','anchor-only','conflict','fractional','reclaim-boundary','erase-conflict','anchor-conflict')) {
+    Reset-Fixture
+    switch ($invalid) {
+        'hint-only' { Write-OpenHint 'ATA-FIXTURE' 'fixture' $script:native 120 }
+        'anchor-only' { $script:diskMarker = $true }
+        'conflict' { $script:current=$script:native-120MB; Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 150 'Hidden' }
+        'fractional' { $script:current=$script:native-120MB-512 }
+        'reclaim-boundary' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 0 'Native' $false 120; $script:current -= 120MB }
+        'erase-conflict' {
+            Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 150 'Hidden'
+            $erasePath=$script:policyFile -replace '\.json$', '-tripwire-erase.json'
+            Write-AtomicJson $erasePath ([ordered]@{ Version=1; SizeMiB=120;
+                Target=(Get-SessionTarget 'fixture' $script:native 120); Stage='Erasing' })
+        }
+        'anchor-conflict' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 120 'Hidden' $true; $script:diskMarker=$true }
+    }
+    Expect-Failure { Invoke-VaultWorkflow DetectDestroy 1 0 'ATA-FIXTURE' $false } 'detect|conflicts|mismatch|whole-MiB'
+    Assert-True (@($script:events | Where-Object { $_ -notlike 'backend:--disk-state*' }).Count -eq 0) "Invalid destruction detection changed the disk: $invalid"
+}
+
+foreach ($changed in @('size','identity','capacity','race-before-offline','race-before-exposure','race-after-exposure')) {
+    Reset-Fixture
+    $script:current=$script:native-120MB
+    $expected=Get-SessionTarget 'fixture' $script:native 120
+    switch ($changed) {
+        'size' { $script:current=$script:native-150MB }
+        'identity' { $script:disk.UniqueId='different-device' }
+        'capacity' { $script:native+=1MB; $script:current+=1MB }
+        'race-before-offline' { $script:changeCapacityAt=2 }
+        'race-before-exposure' { $script:changeCapacityAt=3 }
+        'race-after-exposure' { $script:changeCapacityAt=4 }
+    }
+    Expect-Failure { Invoke-VaultWorkflow Destroy 1 120 'ATA-FIXTURE' $true $false '' 0 0 0 '' $expected } 'target changed|capacity changed|capacity was not restored'
+    Assert-True (!$script:events.Contains('zero-verified') -and !$script:events.Contains('persist-native')) "Changed detection target was erased: $changed"
+}
+Reset-Fixture
+$script:current=$script:native-120MB
+$script:part.Size=$script:native-122MB
+$expected=Get-SessionTarget 'fixture' $script:native 120
+Invoke-VaultWorkflow Destroy 1 120 'ATA-FIXTURE' $true $false '' 0 0 0 '' $expected
+Assert-True ($script:events.Contains('backend:--destroy-hpa --disk 1 --size-mib 120 --serial ATA-FIXTURE')) 'Confirmed destruction did not erase the detected reservation'
+Write-Host 'DETECTED DESTRUCTION TESTS PASSED - read-only planning, conflicts, confirmed target and capacity races'
+
+# A fresh installation must retain its detected boundary even if verification
+# fails after native capacity is exposed. Retry never uses the GUI size field.
+foreach ($failure in @('password','verify')) {
+    Reset-Fixture
+    $script:current = $script:native - 120MB
+    $script:requireOpenHint = $true
+    $script:failAt = $failure
+    Expect-Failure { Run-Workflow 'Open' 0 } 'simulated'
+    Assert-True ($script:current -eq $script:native -and $script:disk.IsOffline) 'Failed Open did not retain safe offline exposure'
+    Assert-True (!(Test-Path -LiteralPath $script:policyFile)) 'Open invented a persistent HPA receipt'
+    Expect-Failure { Run-Workflow 'Open' 150 } 'simulated'
+    Assert-True ($script:events.Contains('backend:--disk 1 --size-mib 120 --serial ATA-FIXTURE verify')) 'Retry lost the original detected size'
+    $script:failAt = ''
+    foreach ($operation in @('Plan','Prepare','Create')) {
+        Expect-Failure { Run-Workflow $operation 512 } 'interrupted Open'
+    }
+    $opened = @(Run-Workflow 'Open' 0 6>&1)
+    Assert-True (($opened -join "`n") -match '(?m)^NTH_VAULT_SIZE_MIB 120\r?$') 'Recovered Open did not publish the authenticated size'
+    Assert-True (!$script:events.Contains('persist-hidden') -and !$script:events.Contains('zero-verified') -and !$script:events.Contains('create-direct')) 'Open recovery modified persistent capacity or vault contents'
+    Run-Workflow 'Close' 120
+    Assert-True (!(Test-Path -LiteralPath (Get-OpenHintPath 'ATA-FIXTURE'))) 'Successful Close retained the recovery hint'
+    Assert-True ((Read-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native).HiddenMiB -eq 120) 'Close did not replace the hint with a verified persistent receipt'
+}
+
+foreach ($invalid in @('identity','capacity','serial','zero','oversize','entire-disk')) {
+    Reset-Fixture
+    Write-OpenHint 'ATA-FIXTURE' 'fixture' $script:native 120
+    $hintPath = Get-OpenHintPath 'ATA-FIXTURE'
+    $hint = Get-Content -LiteralPath $hintPath -Raw | ConvertFrom-Json
+    switch ($invalid) {
+        'identity' { $hint.Identity = 'different-device' }
+        'capacity' { $hint.NativeBytes += 1MB }
+        'serial' { $hint.AtaSerial = 'OTHER-SERIAL' }
+        'zero' { $hint.HiddenMiB = 0 }
+        'oversize' { $hint.HiddenMiB = 131072 }
+        'entire-disk' { $hint.HiddenMiB = $script:native / 1MB }
+    }
+    Write-AtomicJson $hintPath $hint
+    Expect-Failure { Run-Workflow 'Open' 120 } 'Open recovery hint'
+    Assert-True (@($script:events | Where-Object { $_ -match '^(offline:|verify-direct|backend:--restore-native)' }).Count -eq 0) "Invalid recovery hint changed the disk: $invalid"
+}
+
 foreach ($scenario in @('missing','native-receipt','conflict','fractional','unsupported','wrong-identity')) {
     Reset-Fixture
     switch ($scenario) {
         'missing' { $pattern='Cannot detect the HPA size' }
         'native-receipt' { Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 0 'Native'; $pattern='Cannot detect the HPA size' }
-        'conflict' { $script:current=$script:native-150MB; Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 64 'Hidden'; $pattern='conflicts' }
+        'conflict' { $script:current=$script:native-150MB; Write-HpaPolicy 'ATA-FIXTURE' 'fixture' $script:native 64 'Hidden'; $pattern='HPA size mismatch: drive 150 MiB, saved 64 MiB' }
         'fractional' { $script:current=$script:native-150MB-512; $pattern='whole-MiB' }
         'unsupported' { $script:native=200GB; $script:current=$script:native-131072MB; $pattern='whole-MiB' }
         'wrong-identity' { Write-HpaPolicy 'ATA-FIXTURE' 'another-drive' $script:native 150 'Hidden'; $pattern='policy does not match' }

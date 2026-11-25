@@ -15,6 +15,7 @@
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <cwchar>
 #include <cwctype>
 #include <fstream>
 #include <memory>
@@ -75,6 +76,7 @@ enum class GuidedFlow {
     SaveAndHide,
     CreateDirect,
     DestroyAndExtend,
+    TripwireErase,
 };
 
 struct GuidedState {
@@ -83,6 +85,7 @@ struct GuidedState {
     std::wstring disk;
     std::wstring serial;
     std::wstring size;
+    std::wstring destroyTarget;
 };
 
 struct Task {
@@ -154,6 +157,8 @@ LONG_PTR g_windowedStyle{};
 bool g_busy{};
 bool g_direct{};
 bool g_closePending{};
+bool g_tripwireErasePending{};
+std::wstring g_tripwireEraseTarget;
 bool g_reconnectPending{};
 bool g_sessionStale{};
 std::wstring g_directDisk, g_directSize, g_directSerial;
@@ -353,7 +358,9 @@ bool IsActionAvailable(int id) {
         case ID_ONLINE:
             return !g_direct && !g_closePending && !g_sessionStale;
         case ID_OPEN_HIDDEN:
-            return !g_direct;
+            return !g_direct && !g_closePending && !g_tripwireErasePending;
+        case ID_CREATE_TRIPWIRE:
+            return g_direct && !g_legacyNoPassword && !g_closePending && !g_sessionStale && !g_tripwireErasePending;
         case ID_SAVE_AND_HIDE:
             // A failed close or lost session still needs a recovery path.
             return g_direct || g_closePending || g_sessionStale;
@@ -381,6 +388,8 @@ void RefreshControlAvailability() {
 void SetDirectMode(bool active) {
     g_direct = active;
     if (active) {
+        g_tripwireErasePending = false;
+        g_tripwireEraseTarget.clear();
         g_sessionStale = false;
         g_closePending = false;
         g_reconnectPending = false;
@@ -388,12 +397,12 @@ void SetDirectMode(bool active) {
         g_directSize = g_guided.size;
         g_directSerial = g_guided.serial;
         ClearVaultUi();
-        SetText(g_sessionLabel, L"HPA files open - editing directly on Disk " + g_directDisk);
+        SetText(g_sessionLabel, L"Vault open — Disk " + g_directDisk);
     } else {
         g_sessionTarget.clear();
         CancelVaultMove();
         CancelInlineRename();
-        SetText(g_sessionLabel, L"No HPA files open");
+        SetText(g_sessionLabel, L"No vault open");
     }
     RefreshControlAvailability();
 }
@@ -658,7 +667,9 @@ struct UnlockSettings {
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
                              const std::wstring& resumeTarget = {}, UnlockSettings unlock = {},
-                             unsigned tripwireMinutes = 0, const std::wstring& tripwireTarget = {});
+                             const std::wstring& tripwireTarget = {}, const std::wstring& destroyTarget = {});
+
+std::wstring TaskTitle(const std::wstring& display);
 
 void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& display, std::string_view input = {},
@@ -666,7 +677,7 @@ void RunAsync(HWND window, const std::wstring& command,
               const std::wstring& selectionAfterChange = {}, bool parseDiskList = false,
               const std::wstring& renamedFrom = {}) {
     if (g_busy) return;
-    AppendLog(L"\r\n> " + display + L"\r\n");
+    AppendLog(L"\r\n> " + TaskTitle(display) + L"\r\n");
     WriteAuditLog(L"START " + display + L"\r\n");
     auto task = std::make_unique<Task>();
     task->window = window;
@@ -692,7 +703,7 @@ void RunAsync(HWND window, const std::wstring& command,
     }
     task.release();
     CloseHandle(thread);
-    SetBusy(true, L"Operation running...");
+    SetBusy(true, (TaskTitle(display) + L"...").c_str());
 }
 
 HWND AddControl(HWND parent, const wchar_t* className, const wchar_t* text,
@@ -899,27 +910,56 @@ bool IsUnsignedNumber(const std::wstring& value) {
         [](wchar_t character) { return character >= L'0' && character <= L'9'; });
 }
 
-bool CaptureOpenVaultSize(const TaskResult& result, const std::wstring& output) {
-    // Only the successful Open workflow may supply session bounds. In particular,
-    // text file previews and list output must never change the active target.
-    if (result.exitCode != 0 || result.display != L"Disk workflow: Open" ||
-        g_guided.flow != GuidedFlow::OpenHidden || g_guided.stage != 1) return false;
+std::wstring ReadOpenVaultSize(const std::wstring& output) {
     std::wistringstream lines(output);
     std::wstring line, size;
     const std::wstring prefix = L"NTH_VAULT_SIZE_MIB ";
     while (std::getline(lines, line)) {
         if (line.rfind(prefix, 0) != 0) continue;
-        if (!size.empty()) return false;
+        if (!size.empty()) return {};
         auto value = line.substr(prefix.size());
         if (!value.empty() && value.back() == L'\r') value.pop_back();
-        if (!IsUnsignedNumber(value) || value.size() > 6) return false;
+        if (!IsUnsignedNumber(value) || value.size() > 6) return {};
         const auto parsed = std::stoul(value);
-        if (parsed < 1 || parsed > 131071) return false;
+        if (parsed < 1 || parsed > 131071) return {};
         size = std::to_wstring(parsed);
     }
+    return size;
+}
+
+bool CaptureOpenVaultSize(const TaskResult& result, const std::wstring& output) {
+    // Only the successful Open workflow may supply session bounds. In particular,
+    // text file previews and list output must never change the active target.
+    if (result.exitCode != 0 || result.display != L"Disk workflow: Open" ||
+        g_guided.flow != GuidedFlow::OpenHidden || g_guided.stage != 1) return false;
+    const auto size = ReadOpenVaultSize(output);
     if (size.empty()) return false;
     g_guided.size = size;
     SetText(g_size, size);
+    return true;
+}
+
+bool CaptureFailedOpenRecovery(const TaskResult& result, const std::wstring& output) {
+    if (result.exitCode == 0 || result.display != L"Disk workflow: Open" ||
+        g_guided.flow != GuidedFlow::OpenHidden || g_guided.stage != 1) return false;
+    const bool required = HasOutputLine(result.output, "NTH_OPEN_RECOVERY_REQUIRED");
+    if (!required && !HasOutputLine(result.output, "NTH_OPEN_RESTORED")) return false;
+    if (required) {
+        const auto size = ReadOpenVaultSize(output);
+        if (size.empty()) return false;
+        g_directDisk = g_guided.disk;
+        g_directSerial = g_guided.serial;
+        g_directSize = size;
+        SetText(g_size, size);
+    }
+    g_closePending = required;
+    g_sessionStale = g_reconnectPending = false;
+    SetDirectMode(false);
+    ClearVaultUi();
+    SetText(g_sessionLabel, required ? L"Open incomplete — concealment needs recovery" : L"No vault open — HPA boundary restored");
+    SetText(g_locationLabel, required ? L"Drive offline — concealment not verified" :
+        HasOutputLine(result.output, "NTH_OPEN_RESTORED_ONLINE") ? L"HPA concealed — normal volume online" : L"HPA concealed — drive remains offline");
+    SetText(g_status, required ? L"Retry Close & hide vault" : L"No vault was opened. See Console.");
     return true;
 }
 
@@ -937,13 +977,96 @@ std::wstring ReadSessionTarget(std::string_view output) {
     return std::wstring(found.begin(), found.end());
 }
 
-std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& output) {
-    const bool workflow = result.display.rfind(L"Disk workflow:", 0) == 0;
+bool CaptureDestroyPlan(const TaskResult& result, const std::wstring& output) {
+    if (result.exitCode != 0 || result.display != L"Disk workflow: DetectDestroy" ||
+        g_guided.flow != GuidedFlow::DestroyAndExtend || g_guided.stage != 0) return false;
+    std::wistringstream lines(output);
+    std::wstring line, size, target;
+    const std::wstring sizePrefix = L"NTH_DESTROY_SIZE_MIB ", targetPrefix = L"NTH_DESTROY_TARGET ";
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line.rfind(sizePrefix, 0) == 0) {
+            if (!size.empty()) return false;
+            const auto value = line.substr(sizePrefix.size());
+            if (!IsUnsignedNumber(value) || value.size() > 6) return false;
+            const auto parsed = std::stoul(value);
+            if (parsed < 1 || parsed > 131071) return false;
+            size = std::to_wstring(parsed);
+        } else if (line.rfind(targetPrefix, 0) == 0) {
+            if (!target.empty()) return false;
+            target = line.substr(targetPrefix.size());
+            if (target.size() != 64 || target.find_first_not_of(L"0123456789ABCDEF") != std::wstring::npos) return false;
+        }
+    }
+    if (size.empty() || target.empty()) return false;
+    g_guided.size = size;
+    g_guided.destroyTarget = target;
+    // A detection result is not an authenticated editing session. Do not retarget
+    // its pinned size just because the creation field can display the reservation.
+    if (!g_direct && !g_closePending && !g_sessionStale) SetText(g_size, size);
+    return true;
+}
+
+bool CapturePendingTripwire(const TaskResult& result, const std::wstring& output) {
+    if (result.exitCode == 0 || result.display != L"Disk workflow: Open" ||
+        !HasOutputLine(result.output, "NTH_TRIPWIRE_ERASE_PENDING")) return false;
+    const auto target = ReadSessionTarget(result.output);
+    if (target.empty()) return false;
+    auto bounds = result;
+    bounds.exitCode = 0; // Reuse the strict size parser, without opening an editing session.
+    if (!CaptureOpenVaultSize(bounds, output)) return false;
+    g_directDisk = g_guided.disk; g_directSerial = g_guided.serial; g_directSize = g_guided.size;
+    g_tripwireErasePending = g_closePending = true;
+    g_tripwireEraseTarget = target;
+    SetDirectMode(false);
+    ClearVaultUi();
+    ClearVaultPassword();
+    SetText(g_sessionLabel, L"Disk marked for erasure - file access is blocked on this installation too");
+    return true;
+}
+
+std::wstring TaskTitle(const std::wstring& display) {
+    if (display == L"Disk workflow: Open") return L"Open vault";
+    if (display == L"Disk workflow: Create") return L"Create vault";
+    if (display == L"Disk workflow: Close") return L"Close & hide vault";
+    if (display == L"Disk workflow: DetectDestroy") return L"Detect HPA size";
+    if (display == L"Disk workflow: Destroy") return L"Erase vault & reclaim space";
+    if (display == L"Disk workflow: TripwireErase") return L"Processing vault";
+    if (display == L"Disk workflow: Plan") return L"Check available space";
+    if (display == L"Disk workflow: Online") return L"Bring drive online";
+    if (display == L"List HPA files" || display == L"Update HPA file list") return L"Refresh file list";
+    return display.empty() ? L"Operation" : display;
+}
+
+std::wstring FailureSummary(const TaskResult& result) {
+    if (HasOutputLine(result.output, "NTH_PASSWORD_REJECTED"))
+        return L"Could not unlock the vault. Check the password; vault data may also be damaged. See Console for details.";
+    return TaskTitle(result.display) + L" failed. See Console for details.";
+}
+
+bool TripwireErasureVerified(const TaskResult& result) {
+    return result.display == L"Disk workflow: TripwireErase" && HasOutputLine(result.output, "NTH_TRIPWIRE_ERASED");
+}
+
+std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& output, bool recovery = false) {
+    if (!recovery && result.display == L"Disk workflow: TripwireErase") {
+        if (TripwireErasureVerified(result)) {
+            return result.exitCode == 0 ? L"Vault contents erased and verified.\r\n" :
+                L"Vault contents erased and verified. Concealment is incomplete; retry Close & hide vault.\r\n";
+        }
+        return L"Vault operation incomplete. File access is blocked. See nothingthere-gui.log for details.\r\n";
+    }
+    const bool listSummary = result.parseVaultList && result.exitCode == 0 && !recovery;
+    const bool workflow = recovery || result.display.rfind(L"Disk workflow:", 0) == 0;
     const bool directFailure = result.directSource && result.exitCode != 0;
-    if (!workflow && !directFailure) return output;
-    // Keep protocol markers intact for session parsing and audit diagnostics.
-    // Only format workflow-owned lines; file previews and user paths are data.
-    std::wstring formatted;
+    const bool structured = workflow || directFailure || listSummary || result.display == L"Verify stored files" ||
+        result.display == L"Export all HPA files as private 7z";
+    if (!structured) return output;
+    // Presentation only: parsers and the audit log retain the original output.
+    // Do not apply these rules to successful file previews or arbitrary file text.
+    std::wstring formatted = listSummary ? L"File list updated.\r\n" : L"";
+    std::wstring previousLine;
+    bool recoveredCapacityDetails = false;
     std::size_t begin = 0;
     const std::wstring sizePrefix = L"NTH_VAULT_SIZE_MIB ";
     while (begin < output.size()) {
@@ -951,18 +1074,104 @@ std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& o
         auto line = output.substr(begin, end == std::wstring::npos ? end : end - begin);
         const bool carriageReturn = !line.empty() && line.back() == L'\r';
         if (carriageReturn) line.pop_back();
-        if (workflow && line == L"NTH_VAULT_DESTROYED") line = L"HPA storage erased";
+        const auto next = end == std::wstring::npos ? output.size() : end + 1;
+        if (listSummary) {
+            if (line.rfind(L"FILE ", 0) == 0 || line.rfind(L"DIR ", 0) == 0 || line.rfind(L"TYPE ", 0) == 0) {
+                begin = next; continue;
+            }
+            if (line.rfind(L"Storage space:", 0) == 0) {
+                const auto bytes = line.rfind(L'(');
+                const auto unit = bytes == std::wstring::npos ? std::wstring::npos : line.find(L" bytes)", bytes);
+                if (unit != std::wstring::npos && IsUnsignedNumber(line.substr(bytes + 1, unit - bytes - 1)))
+                    line = L"Free space: " + line.substr(bytes + 1, unit - bytes - 1) + L" bytes.";
+            } else if (line.rfind(L"Metadata reserve:", 0) == 0) {
+                line = L"Imports and replacements also need temporary free space.";
+            }
+        }
+        bool workflowStage = false;
+        if (workflow) {
+            for (const auto* prefix : {L"[Open] ", L"[Close] ", L"[Create] ", L"[Prepare] ", L"[Plan] ",
+                    L"[Destroy] ", L"[Online] ", L"[TripwireErase] ", L"[DetectDestroy] "}) {
+                if (line.rfind(prefix, 0) == 0) { line.erase(0, std::wcslen(prefix)); workflowStage = true; break; }
+            }
+            const auto backend = line.find(L"Backend failed (");
+            if (backend != std::wstring::npos) {
+                const auto reason = line.find(L"): ", backend);
+                if (reason != std::wstring::npos) line.erase(backend, reason + 3 - backend);
+            }
+        }
+        if (workflow && result.exitCode == 0 && line.rfind(L"Capacity refresh requires adapter re-enumeration:", 0) == 0) {
+            recoveredCapacityDetails = true;
+            line = L"Refreshing drive capacity...";
+        } else if (recoveredCapacityDetails) {
+            if (workflowStage || line.rfind(L"NTH_", 0) == 0 ||
+                line.rfind(L"Attempting one automatic USB", 0) == 0 || line.rfind(L"Refreshing the USB connection.", 0) == 0)
+                recoveredCapacityDetails = false;
+            else {
+                const bool capacityDetail = line.empty() || line.rfind(L"ATA IDENTIFY transport:", 0) == 0 ||
+                    line.rfind(L"HPA query transport:", 0) == 0 || line.rfind(L"48-bit native-max result failed validation;", 0) == 0 ||
+                    line.rfind(L"CAPACITY REFRESH (", 0) == 0 || line.rfind(L"  ATA visible bytes:", 0) == 0 ||
+                    line.rfind(L"  Windows disk bytes:", 0) == 0 || line.rfind(L"  USB/SCSI reported bytes:", 0) == 0 ||
+                    line.rfind(L"CAPACITY VERIFICATION FAILED:", 0) == 0;
+                if (capacityDetail) { begin = next; continue; }
+                recoveredCapacityDetails = false; // Preserve unexpected warnings and failures.
+            }
+        }
+        if (workflow && line.rfind(L"Type exactly '", 0) == 0) {
+            const auto prompt = line.find(L" to continue:");
+            if (prompt != std::wstring::npos) {
+                line.erase(0, prompt + 13);
+                if (!line.empty() && line.front() == L' ') line.erase(0, 1);
+            }
+        }
+        const bool diagnostic = line.rfind(L"ATA IDENTIFY transport:", 0) == 0 ||
+            line.rfind(L"HPA query transport:", 0) == 0 ||
+            line.rfind(L"48-bit native-max result failed validation;", 0) == 0;
+        const bool capacityCounters = workflow && result.exitCode == 0 &&
+            (line.rfind(L"  current sectors:", 0) == 0 || line.rfind(L"  native sectors:", 0) == 0 ||
+             line.rfind(L"  requested sectors after command:", 0) == 0 || line.rfind(L"  sectors:", 0) == 0 ||
+             line.rfind(L"  ATA visible bytes:", 0) == 0 || line.rfind(L"  Windows disk bytes:", 0) == 0 ||
+             line.rfind(L"  USB/SCSI reported bytes:", 0) == 0);
+        const bool control = workflow && (line.rfind(L"NTH_SESSION_TARGET ", 0) == 0 ||
+            line.rfind(L"NTH_DESTROY_TARGET ", 0) == 0 || line.rfind(L"NTH_DESTROY_SIZE_MIB ", 0) == 0 ||
+            line == L"NTH_USB_CYCLE_REQUESTED" || line == L"NTH_WAIT_RECONNECT");
+        if (diagnostic || capacityCounters || control || line.empty()) { begin = next; continue; }
+        if (workflow && line == L"NTH_VAULT_DESTROYED") line = L"Vault erased";
         else if (workflow && line.rfind(sizePrefix, 0) == 0)
             line = L"HPA size: " + line.substr(sizePrefix.size()) + L" MiB";
+        else if (workflow && line.rfind(L"NTH_DISK_NUMBER ", 0) == 0)
+            line = L"Reconnected drive: Disk " + line.substr(16);
+        else if (workflow && line == L"NTH_RECLAIM_PENDING") line = L"Reclamation pending.";
+        else if (workflow && line == L"NTH_RECONNECT_REQUIRED") line = L"Reconnect drive power before retrying.";
+        else if (workflow && line == L"NTH_PERSISTENT_CONFIGURED") line = L"Concealment saved.";
+        else if (line == L"NTH_UNLOCK_LOCKED") line = L"Unlock temporarily locked.";
+        else if (line == L"NTH_PASSWORD_REJECTED") { begin = next; continue; }
+        else if (line == L"NTH_TRIPWIRE_ERASE_PENDING") line = L"Vault marked for erasure. File access is blocked.";
+        else if (line.rfind(L"VERIFY PASS", 0) == 0) line = L"Vault verified.";
+        else if (line.rfind(L"ZERO VERIFY PASS -", 0) == 0) line = L"Erasure verified.";
+        else if (line.rfind(L"DESTRUCTION VERDICT: PASS -", 0) == 0) line = L"Vault erased and verified.";
+        else if (workflow && line.rfind(L"VERDICT: PASS - ATA IDENTIFY verified ", 0) == 0) line = L"Drive capacity verified.";
+        else if (line.rfind(L"PRIVATE 7Z EXPORT PASS - ", 0) == 0) line = L"Archive exported: " + line.substr(25);
+        else if (line.rfind(L"Protection: encrypted 7z header", 0) == 0) line = L"Password required to view names and files.";
+        else if (workflow && line == L"PASS") { begin = next; continue; }
+        else if (workflow && line.rfind(L"HPA CAPACITY CHANGE (", 0) == 0) line = L"Updating drive capacity...";
+        else if (workflow && line.rfind(L"CAPACITY REFRESH (", 0) == 0) line = L"Checking drive capacity...";
+        else if (workflow && line.rfind(L"CAPACITY REFRESH PASS -", 0) == 0) line = L"Drive capacity verified.";
+        else if (workflow && line == L"Created NothingThere filesystem image: physical HPA storage") line = L"Vault created.";
         else if (directFailure && line == L"NTH_DIRECT_SESSION_INVALID")
-            line = L"HPA editing session ended — reopen HPA files before continuing.";
+            line = L"Editing session ended. Use Open vault to continue.";
         else if (directFailure && line == L"NTH_STORE_REOPEN_REQUIRED")
-            line = L"Storage write interrupted — reopen HPA files and check the committed result before retrying.";
+            line = L"Write interrupted. Reopen the vault and check whether your changes were saved before retrying.";
+        if (line == previousLine && (line == L"Drive capacity verified." || line == L"Vault verified.")) {
+            begin = next;
+            continue;
+        }
+        previousLine = line;
         formatted += line;
         if (carriageReturn) formatted += L'\r';
         if (end == std::wstring::npos) break;
         formatted += L'\n';
-        begin = end + 1;
+        begin = next;
     }
     return formatted;
 }
@@ -1008,19 +1217,18 @@ void EndStaleDirectSession(bool interruptedWrite = false) {
     g_sessionStale = true;
     SetDirectMode(false);
     ClearVaultUi();
-    SetText(g_sessionLabel, L"HPA files closed — reopen required");
+    SetText(g_sessionLabel, L"Vault closed — reopen required");
     SetText(g_locationLabel, interruptedWrite ? L"Write interrupted — the disk may still be exposed" :
             L"Editing session no longer verified");
-    SetText(g_status, interruptedWrite ? L"Open HPA files and check the committed result before retrying" :
-            L"Detect and select the reconnected disk, then use Open HPA files");
+    SetText(g_status, interruptedWrite ? L"Reopen the vault and check whether your changes were saved before retrying" :
+            L"Detect and select the reconnected disk, then use Open vault");
 }
 
 bool RequireDiskNumber(HWND window, std::wstring& disk) {
     disk = SelectedDiskNumber();
     if (!disk.empty()) return true;
     MessageBoxW(window,
-        L"Use Detect disks, then select a drive from the disk dropdown.\n\n"
-        L"Verify its model and size before continuing.",
+        L"Use Detect disks, then select a drive. Check its model and size before continuing.",
         L"Select a disk", MB_OK | MB_ICONWARNING);
     SetFocus(g_disk);
     return false;
@@ -1072,6 +1280,7 @@ struct PasswordDialogState {
     nthmem::Bytes password;
     bool legacyNoPassword{};
     UnlockSettings unlock;
+    decltype(&MessageBoxW) notify{MessageBoxW};
 };
 
 int VaultPasswordDialogResource(bool creating) {
@@ -1095,6 +1304,22 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
     }
     if (!state) return FALSE;
     if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+        auto password = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
+        auto confirmation = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM));
+        if (state->creating && password.view() != confirmation.view()) {
+            state->notify(dialog, L"The passwords do not match.",
+                L"Password mismatch", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        if (!state->creating && password.empty()) {
+            state->legacyNoPassword = true;
+            state->unlock = {};
+            state->password.clear();
+            SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
+            SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM), L"");
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
         if (state->creating && GetWindowTextLengthW(GetDlgItem(dialog, IDC_VAULT_MAX_ATTEMPTS))) {
             BOOL attemptsValid{}, windowValid{}, minutesValid{};
             const UINT attempts = GetDlgItemInt(dialog, IDC_VAULT_MAX_ATTEMPTS, &attemptsValid, FALSE);
@@ -1103,7 +1328,7 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
             if (!attemptsValid || attempts < 1 || attempts > 999 ||
                 !windowValid || window < 1 || window > 10080 ||
                 !minutesValid || minutes < 1 || minutes > 10080) {
-                MessageBoxW(dialog, L"Enter 1–999 failed attempts. Set both the attempt window and lockout duration to 1–10,080 minutes. Leave max attempts blank for unlimited retries.",
+                state->notify(dialog, L"Enter 1–999 failed attempts. Set both the attempt window and lockout duration to 1–10,080 minutes. Leave failed attempts blank for unlimited retries.",
                     L"Check retry settings", MB_OK | MB_ICONWARNING);
                 return TRUE;
             }
@@ -1111,35 +1336,22 @@ INT_PTR CALLBACK PasswordDialogProcedure(HWND dialog, UINT message, WPARAM wPara
         } else {
             state->unlock = {};
         }
-        auto password = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD));
-        auto confirmation = GetSensitiveText(GetDlgItem(dialog, IDC_VAULT_PASSWORD_CONFIRM));
-        if (!state->creating && password.empty()) {
-            state->legacyNoPassword = true;
-            SetWindowTextW(GetDlgItem(dialog, IDC_VAULT_PASSWORD), L"");
-            EndDialog(dialog, IDOK);
-            return TRUE;
-        }
         if (password.size() < 12) {
-            MessageBoxW(dialog, L"Use a password of at least 12 characters.",
+            state->notify(dialog, L"Enter a password of at least 12 characters.",
                 L"Password too short", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
         if (std::any_of(password.begin(), password.end(), [](wchar_t character) {
                 return character < L' ' || character > L'~';
             })) {
-            MessageBoxW(dialog, L"Use printable English/ASCII characters only in this version.",
+            state->notify(dialog, L"Use printable ASCII characters only.",
                 L"Unsupported password character", MB_OK | MB_ICONWARNING);
-            return TRUE;
-        }
-        if (state->creating && password.view() != confirmation.view()) {
-            MessageBoxW(dialog, L"The passwords do not match.",
-                L"Password mismatch", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
         auto utf8 = Utf8Secret(password.view());
         if (utf8.size() < 12 || utf8.size() > 1024) {
             if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
-            MessageBoxW(dialog, L"The password could not be encoded securely.",
+            state->notify(dialog, L"The password could not be encoded securely.",
                 L"Invalid password", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
@@ -1170,82 +1382,13 @@ bool PromptVaultPassword(HWND window, bool creating, UnlockSettings* unlock = nu
     return !g_vaultPassword.empty() || g_legacyNoPassword;
 }
 
-struct TripwireDemo {
-    std::wstring image, source, vaultPath;
-};
-
-INT_PTR CALLBACK TripwireDemoProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        SetDlgItemTextW(dialog, IDC_TRIPWIRE_PATH, L"/my-bait.txt");
-        return TRUE;
-    }
-    if (message != WM_COMMAND) return FALSE;
-    const int id = LOWORD(wParam);
-    if (id == IDCANCEL) {
-        EndDialog(dialog, IDCANCEL);
-        return TRUE;
-    }
-    if (id == IDC_TRIPWIRE_BROWSE_IMAGE || id == IDC_TRIPWIRE_BROWSE_SOURCE) {
-        const bool image = id == IDC_TRIPWIRE_BROWSE_IMAGE;
-        const auto file = image ? ChooseFile(dialog, false, L"Choose a disposable vault image",
-            L"NothingThere images (*.nth;*.img)\0*.nth;*.img\0All files\0*.*\0") : ChooseImportFile(dialog);
-        if (file) SetDlgItemTextW(dialog, image ? IDC_TRIPWIRE_IMAGE : IDC_TRIPWIRE_SOURCE, file->c_str());
-        return TRUE;
-    }
-    if (id != IDOK && id != IDC_TRIPWIRE_SIMULATE) return FALSE;
-    auto& demo = *reinterpret_cast<TripwireDemo*>(GetWindowLongPtrW(dialog, DWLP_USER));
-    demo.image = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_IMAGE));
-    demo.source = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_SOURCE));
-    demo.vaultPath = GetText(GetDlgItem(dialog, IDC_TRIPWIRE_PATH));
-    if (demo.image.empty() || demo.vaultPath.empty() || (id == IDOK && demo.source.empty())) {
-        MessageBoxW(dialog, L"Choose a vault image and enter the bait's path. For Create bait, also choose a source file.",
-            L"Tripwire image demo", MB_OK | MB_ICONWARNING);
-        return TRUE;
-    }
-    EndDialog(dialog, id);
-    return TRUE;
-}
-
-void RunTripwireDemo(HWND window) {
-    TripwireDemo demo;
-    const auto choice = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DEMO), window,
-        TripwireDemoProcedure, reinterpret_cast<LPARAM>(&demo));
-    if (choice != IDOK && choice != IDC_TRIPWIRE_SIMULATE) return;
-    PasswordDialogState password{};
-    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(VaultPasswordDialogResource(false)), window,
-        PasswordDialogProcedure, reinterpret_cast<LPARAM>(&password)) != IDOK) return;
-    std::vector<std::wstring> args;
-    if (!password.password.empty()) args.push_back(L"--password-stdin");
-    const bool creating = choice == IDOK;
-    args.push_back(creating ? L"create-tripwire" : L"simulate-tripwire");
-    args.push_back(demo.image);
-    if (creating) args.push_back(demo.source);
-    args.push_back(demo.vaultPath);
-    RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), args),
-        creating ? L"Create bait file in image" : L"Simulate tripwire on image", FramePassword(password.password));
-}
-
-INT_PTR CALLBACK TripwireDurationProcedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        nthgui::AttachNumericEdit(GetDlgItem(dialog, IDC_TRIPWIRE_DURATION));
-        SetFocus(GetDlgItem(dialog, IDC_TRIPWIRE_DURATION));
-        return FALSE;
-    }
-    if (message != WM_COMMAND) return FALSE;
-    if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog, 0); return TRUE; }
-    if (LOWORD(wParam) != IDOK) return FALSE;
-    BOOL valid{};
-    const UINT minutes = GetDlgItemInt(dialog, IDC_TRIPWIRE_DURATION, &valid, FALSE);
-    if (!valid || minutes < 1 || minutes > 10080) {
-        MessageBoxW(dialog, L"Enter a lockout duration from 1 to 10,080 minutes.",
-            L"Create tripwire file", MB_OK | MB_ICONWARNING);
-        return TRUE;
-    }
-    *reinterpret_cast<unsigned*>(GetWindowLongPtrW(dialog, DWLP_USER)) = minutes;
-    EndDialog(dialog, IDOK);
-    return TRUE;
+bool ConfirmDestructiveTripwire(HWND window, decltype(&MessageBoxW) notify = MessageBoxW) {
+    return notify(window,
+        L"Previewing/editing the bait, exporting a copy of it, or exporting the whole vault as private 7z "
+        L"permanently erases ALL contents of this vault. There is no further confirmation when triggered.\n\n"
+        L"Erasure is verified and the HPA reservation stays in place. Power loss can interrupt erasure. "
+        L"Listing, renaming and verification do not trigger erasure.",
+        L"Create destructive tripwire", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
 void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
@@ -1257,12 +1400,12 @@ void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
 void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
                   const std::wstring& display, bool parseVaultList, std::string_view input) {
     if (!g_direct || arguments.empty()) {
-        MessageBoxW(window, L"Open HPA files or prepare HPA storage before managing files.",
-                    L"No HPA files open", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(window, L"Create or open a vault first.",
+                L"No vault open", MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (g_vaultPassword.empty() && !g_legacyNoPassword) {
-        MessageBoxW(window, L"The HPA session is locked. Open HPA files and enter its password, or leave it blank only for a legacy unencrypted vault.",
+        MessageBoxW(window, L"The HPA session is locked. Open vault and enter its password. Leave blank only for an existing unencrypted vault.",
                     L"Password required", MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -1272,13 +1415,12 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
     actual.insert(actual.end(), arguments.begin(), arguments.end());
     const auto& operation = arguments.front();
     const bool changesContents = operation == L"mkdir" || operation == L"put" || operation == L"put-many" ||
-        operation == L"rename" || operation == L"delete" || operation == L"save-text" || operation == L"create-lock-tripwire";
+        operation == L"rename" || operation == L"delete" || operation == L"save-text" || operation == L"create-erase-tripwire";
     const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
     const nthmem::String framed = g_legacyNoPassword ? nthmem::String(input) : PasswordFramedInput(input);
     RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
              display, framed, parseVaultList, changesContents, true,
-             editorOperation ? arguments.at(1) :
-                 operation == L"create-lock-tripwire" ||
+             (editorOperation || operation == L"create-erase-tripwire") ? arguments.at(1) :
                  ((operation == L"rename" || operation == L"put") && arguments.size() == 3) ? arguments[2] : L"",
              false, operation == L"rename" && arguments.size() == 3 ? arguments[1] : L"");
 }
@@ -1467,15 +1609,15 @@ bool RequireVaultSelection(std::wstring& path, bool fileOnly = false) {
     const int row = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
     path = SelectedVaultPath();
     if (!path.empty() && (!fileOnly || VaultRowText(g_vaultList, row, 1) == L"FILE")) return true;
-    SetText(g_status, fileOnly ? L"Select a file in the list first" : L"Select a file or folder in the list first");
+    SetText(g_status, fileOnly ? L"Select a file first" : L"Select a file or folder first");
     SetFocus(g_vaultList);
     return false;
 }
 
-std::wstring NewVaultFolderPath() {
+std::wstring NewVaultEntryPath(const std::wstring& stem, const std::wstring& extension = {}) {
     const auto directory = SelectedVaultDirectory();
     for (std::size_t suffix = 1;; ++suffix) {
-        const auto name = suffix == 1 ? L"New Folder" : L"New Folder (" + std::to_wstring(suffix) + L")";
+        const auto name = stem + (suffix == 1 ? L"" : L" (" + std::to_wstring(suffix) + L")") + extension;
         const auto path = directory + L"/" + name;
         bool exists = false;
         for (const auto& entry : g_vaultEntries) {
@@ -1487,6 +1629,9 @@ std::wstring NewVaultFolderPath() {
         if (!exists) return path;
     }
 }
+
+std::wstring NewVaultFolderPath() { return NewVaultEntryPath(L"New Folder"); }
+std::wstring NewVaultTripwirePath() { return NewVaultEntryPath(L"Tripwire", L".txt"); }
 
 std::optional<DroppedFileImport> PrepareVaultFileImport(const std::wstring& source,
     const std::wstring& directory, std::wstring& error) {
@@ -1745,7 +1890,7 @@ std::optional<std::vector<DroppedFileImport>> PrepareVaultFileDrop(HWND list, HD
     error.clear();
     if (g_busy || !g_direct || g_closePending || g_sessionStale || g_currentTab != 0) {
         error = g_busy ? L"Wait for the current operation to finish before dropping a file." :
-            L"Open HPA files or prepare HPA storage before dropping a file.";
+            L"Create or open a vault first.";
         return std::nullopt;
     }
     const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
@@ -1910,29 +2055,29 @@ std::wstring OfflineCommand(const std::wstring& disk) {
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
                              const std::wstring& resumeTarget, UnlockSettings unlock,
-                             unsigned tripwireMinutes, const std::wstring& tripwireTarget) {
+                             const std::wstring& tripwireTarget, const std::wstring& destroyTarget) {
     // Process-scoped policy permits our locally built script without altering machine policy.
     std::vector<std::wstring> args{L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"RemoteSigned", L"-File",
         ToolPath(L"disk_workflow.ps1"), L"-Action", action, L"-DiskNumber", disk,
         L"-AtaSerial", serial};
-    if (action != L"Open" || !resumeTarget.empty()) {
+    if ((action != L"Open" && action != L"DetectDestroy") || !resumeTarget.empty()) {
         args.push_back(L"-SizeMiB");
         args.push_back(size);
     }
-    if (action != L"Plan") args.push_back(L"-Confirmed");
-    if (action == L"Create" || action == L"Open" || action == L"Close")
+    if (action != L"Plan" && action != L"DetectDestroy") args.push_back(L"-Confirmed");
+    if (action == L"Create" || action == L"Open" || action == L"Close" || action == L"TripwireErase")
         args.push_back(L"-PasswordStdin");
-    if (action == L"Close" || action == L"Destroy") args.push_back(L"-WaitForReconnect");
+    if (action == L"Close" || action == L"Destroy" || action == L"TripwireErase") args.push_back(L"-WaitForReconnect");
     if (!resumeTarget.empty()) { args.push_back(L"-ResumeTarget"); args.push_back(resumeTarget); }
     if (action == L"Create" && unlock.maxAttempts) {
         args.insert(args.end(), {L"-MaxUnlockAttempts", std::to_wstring(unlock.maxAttempts),
                                  L"-AttemptWindowMinutes", std::to_wstring(unlock.attemptWindowMinutes),
                                  L"-LockoutMinutes", std::to_wstring(unlock.lockoutMinutes)});
     }
-    if (tripwireMinutes) {
-        args.insert(args.end(), {L"-TripwireMinutes", std::to_wstring(tripwireMinutes),
-                                 L"-TripwireTarget", tripwireTarget});
+    if (!tripwireTarget.empty()) {
+        args.insert(args.end(), {L"-TripwireTarget", tripwireTarget});
     }
+    if (!destroyTarget.empty()) args.insert(args.end(), {L"-DestroyTarget", destroyTarget});
     return BuildCommand(L"powershell.exe", args);
 }
 
@@ -1947,36 +2092,21 @@ void ResetGuided() {
     g_guided = {};
 }
 
-unsigned TripwireTriggerMinutes(const TaskResult& result) {
-    if (!result.directSource || result.exitCode != 72) return 0;
-    auto output = result.output.view();
-    constexpr std::string_view marker = "NTH_TRIPWIRE_LOCK ";
-    while (!output.empty()) {
-        const auto end = output.find('\n');
-        auto line = output.substr(0, end);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        if (line.substr(0, marker.size()) == marker) {
-            line.remove_prefix(marker.size());
-            unsigned minutes{};
-            const auto parsed = std::from_chars(line.data(), line.data() + line.size(), minutes);
-            if (parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && minutes <= 10080)
-                return minutes;
-        }
-        if (end == std::string_view::npos) break;
-        output.remove_prefix(end + 1);
-    }
-    return 0;
+bool TripwireTriggered(const TaskResult& result) {
+    return result.directSource && result.exitCode == 72 &&
+        HasOutputLine(result.output, "NTH_TRIPWIRE_ERASE");
 }
 
-void BeginTripwireClose(HWND window, unsigned minutes) {
-    const auto message = L"Tripwire triggered. Closing the HPA and applying a " + std::to_wstring(minutes) + L"-minute lockout.";
-    AppendLog(L"\r\n" + message + L"\r\n");
-    WriteAuditLog(message + L"\r\n");
-    g_guided = {GuidedFlow::SaveAndHide, 1, g_directDisk, g_directSerial, g_directSize};
-    const auto command = WorkflowCommand(L"Close", g_directDisk, g_directSize, g_directSerial,
-        {}, {}, minutes, g_sessionTarget);
+void BeginTripwireErase(HWND window) {
+    const std::wstring message = L"Processing vault...";
+    WriteAuditLog(L"Tripwire triggered. Starting verified erasure.\r\n");
+    if (!g_tripwireErasePending) g_tripwireEraseTarget = g_sessionTarget;
+    g_tripwireErasePending = true;
+    g_guided = {GuidedFlow::TripwireErase, 1, g_directDisk, g_directSerial, g_directSize};
+    const auto command = WorkflowCommand(L"TripwireErase", g_directDisk, g_directSize, g_directSerial,
+        {}, {}, g_tripwireEraseTarget);
     SetBusy(false, message.c_str());
-    RunAsync(window, command, L"Disk workflow: Close", PasswordLineInput());
+    RunAsync(window, command, L"Disk workflow: TripwireErase", PasswordLineInput());
     g_closePending = true;
     SetDirectMode(false);
     ClearVaultUi();
@@ -1984,7 +2114,14 @@ void BeginTripwireClose(HWND window, unsigned minutes) {
     SetText(g_status, message.c_str());
 }
 
-void ContinueGuided(HWND window) {
+void RunDetectedDestroy(HWND window) {
+    RunAsync(window, WorkflowCommand(L"Destroy", g_guided.disk, g_guided.size, g_guided.serial,
+        {}, {}, {}, g_guided.destroyTarget), L"Disk workflow: Destroy");
+}
+
+void ContinueGuided(HWND window,
+                    bool (*confirmDestroy)(HWND, const wchar_t*, const std::wstring&) = Confirm,
+                    void (*runDetectedDestroy)(HWND) = RunDetectedDestroy) {
     if (g_guided.flow == GuidedFlow::OpenHidden || g_guided.flow == GuidedFlow::CreateDirect) {
         if (g_guided.stage == 1) {
             SetDirectMode(true);
@@ -1992,19 +2129,46 @@ void ContinueGuided(HWND window) {
             RunStore(window, {L"list"}, L"List HPA files", true);
         } else {
             ResetGuided();
-            SetText(g_status, L"HPA files open");
-            SetText(g_locationLabel, L"HPA storage exposed — disk offline");
+            SetText(g_status, L"Ready");
+            SetText(g_locationLabel, L"Drive offline");
         }
         return;
     }
     if (g_guided.flow == GuidedFlow::DestroyAndExtend) {
+        if (g_guided.stage == 0) {
+            const std::wstring message = L"PhysicalDrive" + g_guided.disk + L"\nATA serial: " + g_guided.serial +
+                L"\nHPA size: " + g_guided.size + L" MiB\n\n"
+                L"Erase this vault and reclaim its space? All vault files will be permanently deleted.";
+            if (!confirmDestroy(window, L"Erase & reclaim", message)) {
+                ResetGuided();
+                SetText(g_status, L"Erase cancelled.");
+                return;
+            }
+            g_guided.stage = 1;
+            runDetectedDestroy(window);
+            return;
+        }
+        g_tripwireErasePending = false;
+        g_tripwireEraseTarget.clear();
         g_sessionStale = false;
         SetDirectMode(false);
         ClearVaultUi();
         ClearVaultPassword();
         ResetGuided();
-        SetText(g_status, L"HPA storage erased; native capacity restored and existing NTFS extended");
-        SetText(g_locationLabel, L"No active HPA storage — erasure verified");
+        SetText(g_status, L"Vault erased. Full drive capacity restored.");
+        SetText(g_locationLabel, L"No active HPA — erasure verified");
+        return;
+    }
+    if (g_guided.flow == GuidedFlow::TripwireErase) {
+        g_tripwireErasePending = false;
+        g_tripwireEraseTarget.clear();
+        g_sessionStale = g_closePending = g_reconnectPending = false;
+        SetDirectMode(false);
+        ClearVaultUi();
+        ClearVaultPassword();
+        ResetGuided();
+        SetText(g_status, L"Vault contents erased and verified.");
+        SetText(g_locationLabel, L"HPA retained and concealed — normal volume online");
         return;
     }
     if (g_guided.flow == GuidedFlow::SaveAndHide) {
@@ -2015,8 +2179,8 @@ void ContinueGuided(HWND window) {
         ClearVaultUi();
         ClearVaultPassword();
         ResetGuided();
-        SetText(g_status, L"Persistent HPA configured - ATA and Windows capacity verified; NTFS online");
-        SetText(g_locationLabel, L"HPA CONCEALED - ATA and Windows report the verified reduced capacity.");
+        SetText(g_status, L"Vault closed.");
+        SetText(g_locationLabel, L"HPA concealed — normal volume online");
         return;
     }
 }
@@ -2055,10 +2219,10 @@ void CaptureWorkflowDiskNumber(const std::wstring& output) {
 void UpdateModeStatus(const std::wstring& output) {
     if (output.find(L"HPA state: enabled") != std::wstring::npos) {
         SetText(g_locationLabel, output.find(L"WINDOWS CAPACITY NOT VERIFIED") != std::wstring::npos ?
-            L"ATA HPA ACTIVE - Windows capacity differs; concealment is not verified." :
-            L"ATA HPA active — persistence not verified");
+            L"HPA active — Windows capacity differs; concealment not verified." :
+            L"HPA active — power-loss concealment not checked");
     } else if (output.find(L"HPA state: disabled") != std::wstring::npos) {
-        SetText(g_locationLabel, L"Native capacity exposed");
+        SetText(g_locationLabel, L"Full drive capacity visible");
     }
 }
 
@@ -2113,8 +2277,11 @@ void PopulateVaultList(const std::wstring& output) {
 
 void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                    ReplacementPrompt prompt = ConfirmVaultFileReplacement,
-                   ImportFilePicker pickImportFile = ChooseImportFile) {
+                   ImportFilePicker pickImportFile = ChooseImportFile,
+                   bool (*confirmTripwire)(HWND) = [](HWND owner) { return ConfirmDestructiveTripwire(owner); }) {
     if (g_busy) return;
+    if (id == ID_OPEN_HIDDEN && !IsActionAvailable(id)) return;
+    if (g_tripwireErasePending && id == ID_CREATE_TRIPWIRE) return;
     if ((g_direct || g_closePending || g_sessionStale) && (id == ID_NEW_VAULT || (g_direct && id == ID_OPEN_HIDDEN) || id == ID_PLAN ||
         id == ID_CREATE_HPA || id == ID_ONLINE)) {
         MessageBoxW(window, L"Close & conceal the HPA before changing disk modes.",
@@ -2123,8 +2290,8 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
     }
     if (!g_direct && (id == ID_VERIFY_VAULT || id == ID_PREVIEW_TEXT || id == ID_MKDIR ||
         id == ID_IMPORT || id == ID_EXPORT || id == ID_EXPORT_ZIP || id == ID_RENAME || id == ID_DELETE || (id == ID_SAVE_AND_HIDE && !g_closePending && !g_sessionStale))) {
-        MessageBoxW(window, L"Open HPA files or prepare HPA storage before managing its files.",
-                    L"No HPA files open", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(window, L"Create or open a vault first.",
+                    L"No vault open", MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (StartsNewConsoleRound(id) && g_output) SetText(g_output, L"");
@@ -2150,13 +2317,13 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
         case ID_ONLINE:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the original HPA size", size) && Confirm(window, L"Bring normal volume online",
-                L"Refresh and verify Windows capacity before bringing the disk online? Use this recovery control only after concealing the HPA or erasing its storage."))
+                L"Bring the drive online after checking its capacity? Use this only after hiding or erasing the vault."))
                 RunWorkflow(window, L"Online", disk, size, serial);
             break;
         case ID_CREATE_HPA:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
                 Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Conceal HPA",
-                L"Configure persistent concealment, preserving the saved boundary during later edit sessions. If needed, the app will cycle only this adapter's USB port and re-identify the disk. NTFS comes online only after Windows capacity verifies. Continue?")) {
+                L"Verify and hide the vault, then bring the normal volume online?")) {
                 if (g_vaultPassword.empty() && !g_legacyNoPassword && !PromptVaultPassword(window, false)) break;
                 g_directDisk = disk; g_directSerial = serial; g_directSize = size;
                 g_guided = {GuidedFlow::SaveAndHide, 1, disk, serial, size};
@@ -2164,17 +2331,15 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             }
             break;
         case ID_DESTROY:
-            if (RequireDiskNumber(window, disk) && Require(window, g_size, L"the original HPA size", size) &&
-                Require(window, g_serial, L"the ATA serial", serial) && Confirm(window, L"Erase HPA storage and reclaim capacity",
-                L"This permanently zeroes the selected HPA storage region, removes its saved HPA restriction, and extends NTFS after verification. If reconnection is needed, leave the app open: it waits up to 60 seconds and resumes automatically.\n\nA paused reclamation resumes with read-only zero verification, without another erase. Continue?")) {
-                g_guided = {GuidedFlow::DestroyAndExtend, 1, disk, serial, size};
-                RunWorkflow(window, L"Destroy", disk, size, serial);
+            if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial)) {
+                g_guided = {GuidedFlow::DestroyAndExtend, 0, disk, serial, L""};
+                RunWorkflow(window, L"DetectDestroy", disk, L"", serial);
             }
             break;
         case ID_NEW_VAULT:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
-                Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Prepare HPA storage",
-                L"The next screen lets you set the password, retry limit, attempt window, and lockout duration. NothingThere will then check NTFS shrinkability, shrink the supported partition if needed, take the disk offline, and create the vault in its reserved sectors. Existing HPA storage must be erased first. Continue?")) {
+                Require(window, g_size, L"the HPA size", size) && Confirm(window, L"Create vault",
+                L"Create an encrypted vault? The normal NTFS volume may be shrunk and the drive will go offline.")) {
                 UnlockSettings unlock;
                 if (!PromptVaultPassword(window, true, &unlock)) break;
                 g_guided = {GuidedFlow::CreateDirect, 1, disk, serial, size};
@@ -2213,7 +2378,12 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             }
             break;
         case ID_EXPORT_ZIP: {
-            const auto selected = ChooseFile(window, true, L"Export all HPA files as private encrypted 7z",
+            if (g_legacyNoPassword) {
+                MessageBoxW(window, L"Private 7z export requires a vault password. Use Export copy for unencrypted storage.",
+                    L"Private archive password required", MB_OK | MB_ICONINFORMATION);
+                break;
+            }
+            const auto selected = ChooseFile(window, true, L"Export vault as encrypted 7z",
                 L"7z archives (*.7z)\0*.7z\0", L"7z");
             if (selected) {
                 const std::vector<std::wstring> arguments{L"-NoProfile", L"-NonInteractive",
@@ -2230,7 +2400,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             const int selected = ListView_GetNextItem(g_vaultList, -1, LVNI_SELECTED);
             SetFocus(g_vaultList);
             if (selected < 0) {
-                SetText(g_status, L"Select a file or folder in the list to rename");
+                SetText(g_status, L"Select a file or folder to rename");
                 break;
             }
             ListView_EnsureVisible(g_vaultList, selected, FALSE);
@@ -2244,8 +2414,8 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             break;
         case ID_OPEN_HIDDEN:
             if (RequireDiskNumber(window, disk) && Require(window, g_serial, L"the ATA serial", serial) &&
-                Confirm(window, L"Open HPA files",
-                L"The drive will go offline and native ATA capacity will be exposed temporarily. Saved persistent concealment is preserved. Edits use bounded ATA sector commands directly. Continue?")) {
+                Confirm(window, L"Open vault",
+                L"Open this vault? The drive will go offline and its normal volume will be unavailable until you close and hide the vault.")) {
                 if (!PromptVaultPassword(window, false)) break;
                 g_guided = {GuidedFlow::OpenHidden, 1, disk, serial, L""};
                 RunWorkflow(window, L"Open", disk, L"", serial);
@@ -2259,50 +2429,34 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 // pinned; the workflow checks the saved Windows identity too.
                 g_directDisk = disk;
             }
+            if (g_tripwireErasePending) { BeginTripwireErase(window); break; }
             g_guided = {GuidedFlow::SaveAndHide, 1, g_directDisk, g_directSerial, g_directSize};
             RunWorkflow(window, L"Close", g_directDisk, g_directSize, g_directSerial);
             break;
         case ID_CREATE_TRIPWIRE: {
-            if (!g_direct) { RunTripwireDemo(window); break; }
+            if (!IsActionAvailable(ID_CREATE_TRIPWIRE)) break;
             if (!CanRenameInline()) break;
-            if (g_legacyNoPassword) {
-                MessageBoxW(window, L"Timed tripwires require an encrypted HPA vault.", L"Create tripwire file", MB_OK);
-                break;
-            }
-            const auto source = pickImportFile(window);
-            if (!source) break;
-            std::wstring error;
-            const auto plan = PrepareVaultFileImport(*source, SelectedVaultDirectory(), error);
-            if (!plan || plan->replacesFile) {
-                SetText(g_status, plan ? L"Choose a filename that is not already in the vault." : error);
-                MessageBeep(MB_ICONWARNING);
-                break;
-            }
-            unsigned duration{};
-            const auto result = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TRIPWIRE_DURATION), window,
-                TripwireDurationProcedure, reinterpret_cast<LPARAM>(&duration));
-            if (result == IDOK && duration) runStore(window, {L"create-lock-tripwire", *source, plan->destination,
-                std::to_wstring(duration)}, L"Create tripwire file", false);
+            const auto destination = NewVaultTripwirePath();
+            if (confirmTripwire(window)) runStore(window, {L"create-erase-tripwire", destination},
+                L"Create destructive tripwire file", false);
             break;
         }
         case ID_HELP:
             MessageBoxW(window,
-                L"1. Detect disks, select a drive, run Test ATA and choose a size.\n"
-                L"2. Plan / shrink check reports whether NTFS can provide the required space.\n"
-                L"3. Prepare HPA storage shrinks NTFS if needed and opens direct editing.\n"
-                L"   Choose a new password of at least 12 printable English/ASCII characters. It cannot be recovered or reset.\n"
-                L"4. Import and manage files under HPA Storage. Changes are saved immediately and the list updates automatically.\n"
-                L"   Drop files onto a folder row to import inside it, or empty list space to import at the root. The whole batch must fit. Existing files require replacement confirmation.\n"
-                L"5. Close & conceal HPA configures persistent concealment and tries an automatic USB port cycle if capacity is stale. If that cannot verify the drive, reconnect manually and retry. NTFS comes online only when Windows capacity verifies.\n"
-                L"6. Open HPA files asks for that password and returns to editing; Destroy & reclaim erases HPA storage and extends NTFS.\n\n"
-                L"Opening exposes capacity only for the current power session. Saved concealment should return on power loss; confirm this on your hardware. Keep the hpa-state JSON receipts with the app. Persistent changes can be limited to one per power cycle. No automatic crash recovery is provided.",
-                L"NothingThere v0.8.4", MB_OK | MB_ICONINFORMATION);
+                L"1. Detect disks, select the drive, and use Test ATA to check its identity.\n"
+                L"2. Choose the HPA size. Plan / shrink check checks available space without changing the drive.\n"
+                L"3. Create the vault with a password of at least 12 printable ASCII characters. New vaults are always encrypted.\n"
+                L"4. Import and manage files. Changes are saved immediately.\n"
+                L"5. Close & hide vault hides the vault and restores access to the normal volume. Reconnect drive power if asked.\n"
+                L"6. Open vault reopens the vault. Erase & reclaim permanently erases it and reclaims its space.\n\n"
+                L"Keep the hpa-state files with the app. After a crash, the vault may remain exposed; automatic concealment is not provided. Test power-loss concealment on your drive and adapter.",
+                L"NothingThere v0.9.2", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
-                L"Automatic resizing supports one healthy, unencrypted primary NTFS partition on an MBR USB disk. Windows determines the minimum shrinkable size.\n\n"
-                L"RAW disks can hold HPA storage but have no NTFS volume to extend. GPT, dynamic, multi-partition, encrypted and system layouts are refused.\n\n"
-                L"No formatting or conversion is performed. Failed workflows leave the verified disk offline; a successful shrink is not rolled back automatically.",
+                L"Automatic resizing requires an MBR USB drive with one healthy primary NTFS partition and no volume encryption. Windows sets the shrink limit.\n\n"
+                L"Unformatted (RAW) drives can hold a vault but have no NTFS volume to extend. GPT, dynamic, multi-partition and system drives are unsupported.\n\n"
+                L"The app does not format or convert the drive. A failed operation leaves the drive offline where its identity can be verified. Completed shrinking is not undone automatically.",
                 L"Supported disk preparation", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_CLEAR_LOG:
@@ -2446,7 +2600,7 @@ void CreateTaskInterface(HWND window) {
     SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
     HWND help = AddButton(window, L"How it works", 1050, 18, 140, ID_HELP);
 
-    g_settingsGroup = AddControl(window, L"BUTTON", L"Disk && HPA Settings", BS_GROUPBOX,
+    g_settingsGroup = AddControl(window, L"BUTTON", L"Drive settings", BS_GROUPBOX,
                18, 78, 1180, 110);
     AddControl(window, L"STATIC", L"Disk", SS_LEFT, 36, 108, 50, 20);
     g_disk = AddControl(window, WC_COMBOBOXW, L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
@@ -2481,12 +2635,12 @@ void CreateTaskInterface(HWND window) {
     AddControl(window, L"STATIC", L"MiB", SS_LEFT, 1163, 108, 30, 20);
 
     g_sessionLabel = AddControl(window, L"STATIC",
-        L"No HPA files open", SS_LEFT,
+        L"No vault open", SS_LEFT,
         36, 151, 1125, 22);
     AddTip(detect, L"Populates the disk dropdown. Select the drive by its model, capacity and connection type.");
     AddTip(g_disk, L"Choose a detected disk. Expand the dropdown to see its model, capacity, bus and reported serial.");
     AddTip(test, L"Sends read-only ATA IDENTIFY and native-capacity queries. A PASS fills the ATA serial field.");
-    AddTip(help, L"Explains where concealed bytes live, how to open them, and what File Explorer can see. Resize the window or maximize it; F11 toggles fullscreen and Escape leaves fullscreen.");
+    AddTip(help, L"Vault setup and recovery help. F11 toggles fullscreen; Escape exits fullscreen.");
 
     g_tabs = AddControl(window, WC_TABCONTROLW, L"",
         WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH | TCS_OWNERDRAWFIXED,
@@ -2514,10 +2668,10 @@ void CreateTaskInterface(HWND window) {
 
     // HPA Storage contains preparation, editing and concealment in one place.
     HWND vault = g_pages[0];
-    AddTallButton(vault, L"PREPARE HPA STORAGE", 25, 20, 330, ID_NEW_VAULT);
-    AddTallButton(vault, L"OPEN HPA FILES", 370, 20, 225, ID_OPEN_HIDDEN);
-    AddTallButton(vault, L"CLOSE && CONCEAL HPA", 610, 20, 285, ID_SAVE_AND_HIDE, true);
-    AddTallButton(vault, L"VERIFY STORED FILES", 910, 20, 217, ID_VERIFY_VAULT);
+    AddTallButton(vault, L"CREATE VAULT", 25, 20, 330, ID_NEW_VAULT);
+    AddTallButton(vault, L"OPEN VAULT", 370, 20, 225, ID_OPEN_HIDDEN);
+    AddTallButton(vault, L"CLOSE && HIDE VAULT", 610, 20, 285, ID_SAVE_AND_HIDE, true);
+    AddTallButton(vault, L"VERIFY FILES", 910, 20, 217, ID_VERIFY_VAULT);
 
     g_vaultList = AddControl(vault, WC_LISTVIEWW, L"",
         WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | WS_TABSTOP,
@@ -2546,13 +2700,13 @@ void CreateTaskInterface(HWND window) {
     HWND createFolder = AddButton(vault, L"Create folder", 695, firstActionRow, 211, ID_MKDIR, false, actionButtonHeight);
     HWND import = AddButton(vault, L"Import file", 827, firstActionRow, 122, ID_IMPORT, false, actionButtonHeight);
     HWND tripwire = AddButton(vault, L"Create tripwire file", 959, firstActionRow, 168, ID_CREATE_TRIPWIRE, false, actionButtonHeight);
-    AddTip(tripwire, L"With an encrypted HPA open, create bait that closes the vault and starts a timed app lock. Otherwise, open the image demo.");
+    AddTip(tripwire, L"Requires an open encrypted vault. Creates bait that permanently erases ALL vault contents when read or exported.");
     AddTip(createFolder, L"Creates New Folder (or a numbered name) in the selected folder or selected file's parent; no selection uses the root.");
     AddTip(import, L"Choose a file to import into the selected folder or selected file's parent; no selection uses the root. Existing files require replacement confirmation.");
     HWND rename = AddButton(vault, L"Rename", 695, firstActionRow + actionRowStep, 211, ID_RENAME, false, actionButtonHeight);
-    AddTip(rename, L"Select a file or folder in the list, then rename it using the native Windows editor.");
+    AddTip(rename, L"Rename the selected file or folder. You can also double-click its name.");
     AddButton(vault, L"Delete", 916, firstActionRow + actionRowStep, 211, ID_DELETE, true, actionButtonHeight);
-    AddButton(vault, L"View / edit selected .txt", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
+    AddButton(vault, L"View / edit text", 695, firstActionRow + 2 * actionRowStep, 432, ID_PREVIEW_TEXT, false, actionButtonHeight);
     AddButton(vault, L"Export copy", 695, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT, false, actionButtonHeight);
     HWND exportZip = AddButton(vault, L"Export private 7z", 916, firstActionRow + 3 * actionRowStep, 211, ID_EXPORT_ZIP, false, actionButtonHeight);
     AddTip(exportZip, L"Exports an AES-256 protected 7z whose file list and contents both require the vault password.");
@@ -2568,11 +2722,11 @@ void CreateTaskInterface(HWND window) {
     AddButton(advanced, L"Take offline", 45, 125, 165, ID_OFFLINE);
     AddButton(advanced, L"Bring online", 225, 125, 165, ID_ONLINE);
     HWND conceal = AddButton(advanced, L"Conceal HPA", 405, 125, 175, ID_CREATE_HPA, true);
-    HWND destroy = AddButton(advanced, L"Destroy && reclaim", 595, 125, 240, ID_DESTROY, true);
+    HWND destroy = AddButton(advanced, L"Erase && reclaim", 595, 125, 240, ID_DESTROY, true);
     HWND prepHelp = AddButton(advanced, L"NTFS help", 850, 125, 247, ID_SETUP_HELP);
     AddTip(plan, L"Checks native capacity, supported layout and NTFS shrinkability without resizing the partition.");
     AddTip(conceal, L"Verifies stored files, enables the HPA, refreshes Windows capacity and brings NTFS online only after verification.");
-    AddTip(destroy, L"Exposes and zeroes HPA storage, verifies every byte, then extends the existing supported NTFS partition.");
+    AddTip(destroy, L"Detects the HPA size, asks for confirmation, then permanently erases the vault and reclaims its space.");
     AddTip(prepHelp, L"Explains how the visible NTFS partition is prepared after the HPA is active.");
 
     ShowTabPage(0);
@@ -2605,10 +2759,9 @@ void RequestAppClose(HWND window, decltype(&MessageBoxW) notify = MessageBoxW) {
     }
     if (g_direct || g_closePending || g_sessionStale || g_reconnectPending) {
         notify(window,
-            L"The HPA is still open or its concealment has not been verified.\n\n"
-            L"Use Close & conceal HPA and wait for it to succeed before closing the application.\n\n"
-            L"If concealment fails, follow the recovery instructions and retry. The application will remain open.",
-            L"Close & conceal HPA before exiting", MB_OK | MB_ICONWARNING);
+            L"The vault is open or concealment is not verified.\n\n"
+            L"Use Close & hide vault before exiting. If it fails, follow the recovery instructions and retry.",
+            L"Close & hide vault before exiting", MB_OK | MB_ICONWARNING);
         return;
     }
     CancelInlineRename();
@@ -2720,10 +2873,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 SetDirectMode(false);
                 ClearVaultUi();
             }
-            SetText(g_sessionLabel,L"Waiting for drive power reconnection - the current operation will resume automatically");
-            SetText(g_locationLabel,L"RECONNECT DRIVE POWER NOW - adapter refresh failed; waiting up to 60 seconds to resume automatically.");
-            SetText(g_status,L"Disconnect drive power, then reconnect. Leave the app open; do not run Destroy again.");
-            AppendLog(L"\r\nRECONNECT DRIVE POWER NOW. Waiting up to 60 seconds; the current operation resumes automatically after verification.\r\n");
+            SetText(g_sessionLabel,L"Waiting for drive power reconnection");
+            SetText(g_locationLabel,L"Reconnect drive power within 60 seconds to resume automatically.");
+            SetText(g_status,L"Leave the app open. Do not start another erase.");
+            AppendLog(L"\r\nReconnect drive power within 60 seconds. This operation will resume automatically. Leave the app open.\r\n");
             MessageBeep(MB_ICONEXCLAMATION);
             return 0;
         case kResumeSession:
@@ -2732,8 +2885,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
         case kTaskComplete: {
             std::unique_ptr<TaskResult> result(
                 reinterpret_cast<TaskResult*>(lParam));
-            if (const auto minutes = TripwireTriggerMinutes(*result); minutes && g_direct) {
-                BeginTripwireClose(window, minutes);
+            if (TripwireTriggered(*result) && g_direct) {
+                BeginTripwireErase(window);
                 return 0;
             }
             TextDocument document;
@@ -2764,7 +2917,18 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 result->exitCode = 1;
                 output += L"\r\nOpen did not return a verified HPA size. File access was not started.\r\n";
             }
-            if (g_guided.flow == GuidedFlow::SaveAndHide || g_guided.flow == GuidedFlow::DestroyAndExtend)
+            if (result->exitCode == 0 && result->display == L"Disk workflow: TripwireErase" && !TripwireErasureVerified(*result)) {
+                result->exitCode = 1;
+                output += L"\r\nVault operation did not return verified completion. File access remains blocked.\r\n";
+            }
+            CapturePendingTripwire(*result, output);
+            if (result->exitCode == 0 && g_guided.flow == GuidedFlow::DestroyAndExtend &&
+                g_guided.stage == 0 && !CaptureDestroyPlan(*result, output)) {
+                result->exitCode = 1;
+                output += L"\r\nNo unambiguous destruction target was returned. No erasure was started.\r\n";
+            }
+            if (g_guided.flow == GuidedFlow::SaveAndHide || g_guided.flow == GuidedFlow::DestroyAndExtend ||
+                g_guided.flow == GuidedFlow::TripwireErase)
                 CaptureWorkflowDiskNumber(output);
             if (HasWorkflowMarker(*result, output, L"NTH_VAULT_DESTROYED")) {
                 g_sessionStale = false;
@@ -2785,16 +2949,15 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
             }
             if (!result->recoveryLog.empty()) {
                 const auto recovery = Utf8ToWide(result->recoveryLog);
-                AppendLog(recovery);
+                AppendLog(FormatConsoleOutput(*result, recovery, true));
                 WriteAuditLog(recovery);
             }
             AppendLog(FormatConsoleOutput(*result, output));
             const std::wstring conclusion = L"\r\n[exit code " +
                 std::to_wstring(result->exitCode) + L"]\r\n";
-            AppendLog(conclusion);
+            AppendLog(L"\r\n");
             WriteAuditLog(result->display + L"\r\n" + output + conclusion);
-            SetBusy(false, result->exitCode == 0 ? L"Completed successfully" :
-                                                   L"Operation failed — inspect output");
+            SetBusy(false, result->exitCode == 0 ? L"Done" : L"Operation failed — see Console");
             if (result->parseDiskList && result->exitCode == 0)
                 SetText(g_status, g_diskChoices.empty() ?
                     L"No disks detected — inspect the output, then try Detect disks again" :
@@ -2807,8 +2970,19 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 const bool sessionLost = DirectSessionWasLost(*result, output);
                 const bool interruptedWrite = StoreWriteNeedsReopen(*result, output);
                 const bool reconnect = output.find(L"NTH_RECONNECT_REQUIRED") != std::wstring::npos;
-                if (sessionLost || interruptedWrite) {
+                if (CaptureFailedOpenRecovery(*result, output)) {
+                    // The workflow reports whether restoring the saved boundary completed.
+                } else if (sessionLost || interruptedWrite) {
                     EndStaleDirectSession(interruptedWrite);
+                } else if (g_guided.flow == GuidedFlow::TripwireErase) {
+                    g_closePending = true;
+                    g_reconnectPending = reconnect;
+                    SetDirectMode(false);
+                    ClearVaultUi();
+                    ClearVaultPassword();
+                    SetText(g_sessionLabel, L"Tripwire erasure incomplete");
+                    SetText(g_locationLabel, L"Drive offline. Do not create a replacement vault.");
+                    SetText(g_status, L"Retry Close & hide vault to finish erasure and concealment");
                 } else if (g_guided.flow == GuidedFlow::SaveAndHide) {
                     // SET MAX may have succeeded even though Windows verification failed.
                     // Do not keep a direct-edit session open against concealed sectors.
@@ -2816,30 +2990,29 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     g_reconnectPending = reconnect || output.find(L"persistent SET MAX per power cycle") != std::wstring::npos;
                     SetDirectMode(false);
                     ClearVaultUi();
-                    SetText(g_sessionLabel, reconnect ? L"Persistent setting accepted - reconnect drive power, detect and select the disk, then retry Close & conceal HPA" :
-                        L"Close incomplete - retry Close & conceal HPA, or Open HPA files to inspect");
-                    SetText(g_locationLabel, reconnect ? L"RECONNECT REQUIRED - persistent command accepted; Windows capacity not yet verified. Disk offline." :
-                        L"CONCEALMENT NOT VERIFIED - disk left offline where identity was verified. See results below.");
-                    SetText(g_status, reconnect ? L"Reconnect the drive, detect and select it, then retry Close & conceal HPA" :
+                    SetText(g_sessionLabel, L"Close incomplete — concealment not verified");
+                    SetText(g_locationLabel, reconnect ? L"Capacity setting saved. Reconnect drive power. Drive offline." :
+                        L"Drive left offline where its identity could be verified. See Console.");
+                    SetText(g_status, reconnect ? L"Reconnect the drive, detect and select it, then retry Close & hide vault" :
                         L"Close incomplete - inspect the output before proceeding");
                 } else if (g_guided.flow == GuidedFlow::DestroyAndExtend &&
                     output.find(L"NTH_RECLAIM_PENDING") != std::wstring::npos) {
-                    SetText(g_sessionLabel,L"Reclamation paused - Destroy & reclaim resumes with read-only checks, without another erase");
-                    SetText(g_locationLabel,L"RECLAMATION PENDING - the operation is no longer waiting. Reconnect if instructed, then resume Destroy & reclaim.");
-                    SetText(g_status,L"Reclamation paused - inspect the output; a retry resumes verification and extension");
+                    SetText(g_sessionLabel,L"Reclamation paused — vault already erased");
+                    SetText(g_locationLabel,L"Reconnect if instructed, then retry Erase & reclaim. The app is no longer waiting.");
+                    SetText(g_status,L"Retrying verifies erasure and reclaims space without another erase");
                 }
                 ResetGuided();
                 if (savedText && g_textEditor) {
                     SendDlgItemMessageW(g_textEditor, IDC_TEXT_BODY, EM_SETREADONLY, !g_direct, 0);
                     EnableWindow(GetDlgItem(g_textEditor, IDOK), g_direct);
                 }
-                MessageBoxW(savedText && g_textEditor ? g_textEditor : window, interruptedWrite ? L"A storage write was interrupted and may already have committed.\n\nUse Open HPA files to reload and verify the stored result before retrying. The disk may still be exposed. Do not recreate HPA storage." :
-                    sessionLost ? L"The direct editing session is no longer valid. The source operation was not started.\n\nIf the drive reconnected, use Detect disks and select it from the dropdown, then select Open HPA files and retry. Do not recreate HPA storage." :
-                    reconnect ? L"The persistent capacity setting was accepted, but the adapter still reports the old size. The disk was left offline.\n\nDisconnect the drive from power, reconnect it, use Detect disks and select it from the dropdown, and retry the same operation. Do not recreate HPA storage." :
-                    savedText ? (L"Save failed. Your draft is still open.\n\n" + output).c_str() :
-                    HasOutputLine(result->output, "NTH_TRIPWIRE_LOCKED") ? L"Tripwire cooldown is active. See the console for the unlock time." :
-                    unlockLocked ? L"Too many failed attempts. See the console for the unlock time." :
-                    L"The operation did not complete successfully. Inspect the output panel before continuing.",
+                MessageBoxW(savedText && g_textEditor ? g_textEditor : window, interruptedWrite ? L"The write was interrupted. Your changes may already be saved.\n\nReopen the vault and check them before retrying. The vault may still be exposed. Do not create a replacement vault." :
+                    sessionLost ? L"The editing session ended before this operation started.\n\nDetect and select the reconnected drive, then use Open vault. Do not create a replacement vault." :
+                    reconnect ? L"The capacity setting was saved, but Windows still reports the old size. The drive is offline.\n\nReconnect drive power, detect and select it, then retry the same operation. Do not create a replacement vault." :
+                    savedText ? L"Save failed. Your draft is still open. See Console for details." :
+                    g_tripwireErasePending ? L"Erasure or concealment is incomplete. See Console, then retry Close & hide vault. Do not create a replacement vault." :
+                    unlockLocked ? L"Unlock temporarily locked. See Console for the unlock time." :
+                    FailureSummary(*result).c_str(),
                             L"NothingThere", MB_OK | MB_ICONWARNING);
             } else if (openText) {
                 const auto closed = DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_TEXT_EDITOR), window,
@@ -2917,7 +3090,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.8.4",
+        L"NothingThere v0.9.2",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;

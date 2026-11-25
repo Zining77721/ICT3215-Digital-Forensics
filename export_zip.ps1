@@ -24,7 +24,7 @@ $archivePassword = ''
 if ($ArchivePasswordStdin) {
     $archivePassword = [Console]::In.ReadLine()
     if ([string]::IsNullOrEmpty($archivePassword) -or $archivePassword.Length -lt 12 -or
-        $archivePassword.Length -gt 128) { throw 'A ZIP password of 12 to 128 characters is required.' }
+        $archivePassword.Length -gt 128) { throw 'Use an archive password of 12 to 128 characters.' }
 } elseif ($PSCmdlet.ParameterSetName -eq 'Direct') {
     $archivePassword = $vaultPassword
 }
@@ -63,12 +63,12 @@ try {
     [void][Reflection.Assembly]::LoadFrom($zipLibrary)
     $destination = [IO.Path]::GetFullPath($OutputPath)
     if ([string]::IsNullOrEmpty($archivePassword)) {
-        throw 'Private 7z export requires a password. A blank-password legacy vault cannot create a protected archive.'
+        throw 'Private 7z export requires a password. Supply a separate archive password for unencrypted storage.'
     }
     if ($PSCmdlet.ParameterSetName -eq 'Image') {
         $source = [IO.Path]::GetFullPath($ImagePath)
         if ($source.Equals($destination,[StringComparison]::OrdinalIgnoreCase)) {
-            throw 'ZIP output cannot replace its source filesystem image.'
+            throw 'The archive cannot replace its source vault image.'
         }
         $arguments = @('export-stream',$source)
     } else {
@@ -104,7 +104,7 @@ try {
     if (![string]::IsNullOrEmpty($vaultPassword)) { $info.EnvironmentVariables['NTH_VAULT_PASSWORD'] = $vaultPassword }
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
-    if (!$process.Start()) { throw 'Could not start ZIP source reader.' }
+    if (!$process.Start()) { throw 'Could not read vault files for export.' }
     $errors = $process.StandardError.ReadToEndAsync()
     $reader = [IO.BinaryReader]::new($process.StandardOutput.BaseStream)
     $streamHeader = $reader.ReadBytes(8)
@@ -162,7 +162,7 @@ try {
         $files++
     }
     if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)) -cne "NTHDONE`0" -or
-        $reader.BaseStream.ReadByte() -ne -1) { throw 'ZIP source verification did not complete.' }
+        $reader.BaseStream.ReadByte() -ne -1) { throw 'File verification did not complete. Archive export stopped.' }
     $process.WaitForExit()
     $diagnostics = $errors.GetAwaiter().GetResult()
     if ($diagnostics) { Write-Host $diagnostics.TrimEnd() }
@@ -209,7 +209,7 @@ try {
     else { [IO.File]::Move($outerStaged,$destination) }
     $ownsStaged = $false
     Write-Host "PRIVATE 7Z EXPORT PASS - $files file(s), $directories folder(s), $totalBytes bytes of verified file data."
-    Write-Host 'Protection: encrypted 7z header and encrypted inner ZIP; original names and contents require the vault password.'
+    Write-Host 'Protection: encrypted 7z header and inner ZIP; names and contents require the archive password.'
     Write-Host "Saved 7z: $destination"
 } catch {
     $failure = $_
@@ -220,7 +220,7 @@ try {
             try {
                 $diagnostics = $errors.GetAwaiter().GetResult()
                 if ($diagnostics) { Write-Host $diagnostics.TrimEnd() }
-                $tripwireTriggered = $process.ExitCode -eq 72 -and $diagnostics -match '(?m)^NTH_TRIPWIRE_LOCK [0-9]+\r?$'
+                $tripwireTriggered = $process.ExitCode -eq 72 -and $diagnostics -cmatch '(?m)^NTH_TRIPWIRE_ERASE\r?$'
             } catch {}
         }
     }

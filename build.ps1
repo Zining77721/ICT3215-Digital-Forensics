@@ -4,7 +4,7 @@ param(
     [string]$TestOutputDirectory = (Join-Path $PSScriptRoot 'tests\bin')
 )
 $ErrorActionPreference = 'Stop'
-$appExecutable = 'NothingThereApp-v0.8.4.exe'
+$appExecutable = 'NothingThereApp-v0.9.2.exe'
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) {

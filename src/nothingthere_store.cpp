@@ -1,5 +1,6 @@
 #include "physical_store.h"
 #include "store_crypto.h"
+#include "tripwire_marker.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -102,18 +103,13 @@ struct Node {
     nthcrypto::Nonce nonce{};
     nthcrypto::Tag tag{};
     bool tripwire{};
-    unsigned tripwireMinutes{};
+    unsigned tripwireMinutes{}; // Legacy on-disk field; all physical tripwires now erase.
 };
 
 constexpr std::uint32_t kDirectoryEntry = 1;
 constexpr std::uint32_t kTripwireEntry = 2;
 constexpr unsigned kMaxTripwireMinutes = 10080;
-constexpr int kTripwireLockExitCode = 72;
-
-void ReportTripwireAccess(const Node& node, const std::string& path, const char* operation) {
-    if (node.tripwire)
-        std::cout << "NTH_TRIPWIRE_OPEN operation=" << operation << " path=" << path << '\n';
-}
+constexpr int kTripwireEraseExitCode = 72;
 
 constexpr std::size_t kInlineSnapshotBytes = sizeof(Superblock::reserved) - sizeof(SnapshotRoot);
 constexpr std::size_t kEncryptedInlineSnapshotBytes =
@@ -218,10 +214,15 @@ public:
                 for (std::uint64_t n = 0; n < 2; ++n) {
                     std::array<std::uint8_t, kSectorSize> old{};
                     if (!Read(n, old.data())) return false;
-                    if (std::memcmp(old.data(), "NTHFS1", 6) == 0) {
-                        std::cerr << "An HPA filesystem already exists. Open its files or explicitly erase it first.\n";
+                    if (std::memcmp(old.data(), "NTHFS1", 6) == 0 || nthtripwire::LooksLikeMarker(old.data())) {
+                        std::cerr << "A vault already exists. Open it, or erase it before creating a replacement.\n";
                         return false;
                     }
+                }
+                std::array<std::uint8_t, kSectorSize> anchor{};
+                if (!Read(sectors_ - 1, anchor.data()) || nthtripwire::LooksLikeMarker(anchor.data())) {
+                    std::cerr << "A pending tripwire marker must be erased before creating storage.\n";
+                    return false;
                 }
             }
             return true;
@@ -258,6 +259,7 @@ public:
     }
 
     std::uint64_t SectorCount() const { return sectors_; }
+    std::uint64_t BaseSector() const { return baseSector_; }
     bool IsPhysical() const { return physical_; }
 
     bool Read(std::uint64_t sector, std::uint8_t* buffer, std::uint32_t count = 1) {
@@ -416,12 +418,17 @@ public:
 
     bool Open(const std::string& imagePath, bool readOnly = false) {
         if (!image_.Open(imagePath, false, 0, readOnly)) return false;
+        if (PendingMarker()) {
+            std::cerr << "NTH_TRIPWIRE_ERASE_PENDING\n"
+                      << "This vault is marked for erasure on disk. File access is refused; finish erasure recovery.\n";
+            return false;
+        }
         std::array<std::uint8_t, kSectorSize> first{}, second{};
         if (!image_.Read(0, first.data()) || !image_.Read(1, second.data())) return false;
         const auto one = DecodeSuperblock(first);
         const auto two = DecodeSuperblock(second);
         if (!one && !two) {
-            std::cerr << "No valid NothingThere superblock was found.\n";
+            std::cerr << "No valid vault header found.\n";
             return false;
         }
         std::vector<Superblock> candidates;
@@ -437,7 +444,7 @@ public:
             if (super_.totalSectors != image_.SectorCount() || super_.totalSectors < 128) continue;
             if (super_.version == kEncryptedVersion) {
                 if (g_storePassword.empty()) {
-                    std::cerr << "This NTHFS3 vault is encrypted. Supply its password.\n";
+                    std::cerr << "This vault is encrypted. Enter its password.\n";
                     std::cerr << "NTH_PASSWORD_REJECTED\n";
                     return false;
                 }
@@ -449,10 +456,10 @@ public:
                 acceptedPassword = true;
             } else if (!g_storePassword.empty()) {
                 if (!g_allowLegacyCloseVerification) {
-                    std::cerr << "This is an unencrypted legacy vault, not an NTHFS3 encrypted vault.\n";
+                    std::cerr << "This vault is unencrypted. Leave the password blank.\n";
                     return false;
                 }
-                std::cerr << "WARNING: legacy NTHFS1/NTHFS2 vault verified for concealment; its file contents remain unencrypted.\n";
+                std::cerr << "Vault verified for concealment. Its contents remain unencrypted.\n";
             }
             const bool loaded = super_.version == kLegacyVersion ?
                 (super_.nextFreeSector >= 2 && super_.nextFreeSector <= super_.totalSectors && Scan()) : LoadSnapshot();
@@ -466,6 +473,107 @@ public:
             "Unlock failed: the password is incorrect or encrypted storage is damaged.\n");
         return false;
     }
+
+    bool ArmTripwireErasure() {
+        if (!image_.IsPhysical() || !encrypted_) return false;
+        nthtripwire::Marker marker{};
+        std::memcpy(marker.magic, "NTHERASE", 8);
+        marker.version = 1;
+        marker.sectorBytes = kSectorSize;
+        marker.regionSectors = image_.SectorCount();
+        marker.nativeSectors = image_.BaseSector() + image_.SectorCount();
+        const auto crypto = ReadCryptoHeader(super_);
+        std::memcpy(marker.salt, crypto.salt, sizeof(marker.salt));
+        marker.iterations = crypto.pbkdf2Iterations;
+        nthcrypto::Hmac binding{}, authentication{};
+        if (!MarkerDeviceBinding(encryptionKey_, binding)) return false;
+        std::memcpy(marker.deviceBinding, binding.data(), binding.size());
+        if (!nthcrypto::ComputeHmac(encryptionKey_, MarkerAuthenticatedBytes(marker), authentication)) return false;
+        std::memcpy(marker.authentication, authentication.data(), authentication.size());
+        if (!PersistMarker(marker)) {
+            std::cerr << "NTH_STORE_REOPEN_REQUIRED\nNTH_TRIPWIRE_ERASE_PENDING\n"
+                      << "Could not verify durable tripwire markers. File contents were not returned.\n";
+            return false;
+        }
+        return true;
+    }
+
+    bool ErasePendingTripwire(const std::string& imagePath) {
+        if (!image_.Open(imagePath, false) || !image_.IsPhysical()) return false;
+        std::optional<nthtripwire::Marker> accepted;
+        for (const auto sector : nthtripwire::MarkerSectors(image_.SectorCount())) {
+            nthtripwire::Marker candidate{};
+            if (!image_.Read(sector, reinterpret_cast<std::uint8_t*>(&candidate))) return false;
+            if (!nthtripwire::ValidShape(candidate) || candidate.regionSectors != image_.SectorCount() ||
+                candidate.nativeSectors != image_.BaseSector() + image_.SectorCount()) continue;
+            if (accepted && std::memcmp(&*accepted, &candidate, sizeof(candidate)) == 0) continue;
+            nthcrypto::Salt salt{};
+            std::memcpy(salt.data(), candidate.salt, salt.size());
+            nthcrypto::Key key{};
+            nthmem::ScopedWipe wipeKey(key);
+            nthcrypto::Hmac authentication{}, binding{};
+            if (!nthcrypto::DeriveKey(g_storePassword, salt, candidate.iterations, key) ||
+                !nthcrypto::ComputeHmac(key, MarkerAuthenticatedBytes(candidate), authentication) ||
+                !nthcrypto::ConstantTimeEqual(authentication.data(), candidate.authentication, authentication.size()) ||
+                !MarkerDeviceBinding(key, binding) ||
+                !nthcrypto::ConstantTimeEqual(binding.data(), candidate.deviceBinding, binding.size())) continue;
+            if (accepted && std::memcmp(&*accepted, &candidate, sizeof(candidate)) != 0) {
+                std::cerr << "Conflicting authenticated tripwire markers; erasure refused.\n";
+                return false;
+            }
+            accepted = candidate;
+        }
+        if (!accepted) {
+            std::cerr << "No authenticated tripwire marker matches this disk, region and password. Erasure refused.\n";
+            return false;
+        }
+        // Repair an interrupted marker write before touching the remaining payload.
+        if (!PersistMarker(*accepted)) return false;
+        if (!nthtripwire::ErasePayloadThenMarkers(image_.SectorCount(),
+                [&](auto sector, auto* data, auto count) { return image_.Read(sector, data, count); },
+                [&](auto sector, const auto* data, auto count) { return image_.Write(sector, data, count); },
+                [&]() { return image_.Flush(); })) {
+            std::cerr << "Tripwire erase/verification failed. Surviving markers continue to block file access.\n";
+            return false;
+        }
+        std::cout << "TRIPWIRE ERASE PASS - all reserved sectors zeroed and verified; disk markers cleared last.\n";
+        return true;
+    }
+
+private:
+    bool PendingMarker() {
+        if (image_.SectorCount() < 4) return true;
+        for (const auto sector : nthtripwire::MarkerSectors(image_.SectorCount())) {
+            std::array<std::uint8_t, kSectorSize> bytes{};
+            // An unreadable marker location must not permit fallback to a backup root.
+            if (!image_.Read(sector, bytes.data()) || nthtripwire::LooksLikeMarker(bytes.data())) return true;
+        }
+        return false;
+    }
+
+    static nthmem::Bytes MarkerAuthenticatedBytes(nthtripwire::Marker marker) {
+        std::memset(marker.authentication, 0, sizeof(marker.authentication));
+        const auto* begin = reinterpret_cast<const std::uint8_t*>(&marker);
+        return {begin, begin + sizeof(marker)};
+    }
+
+    static bool MarkerDeviceBinding(const nthcrypto::Key& key, nthcrypto::Hmac& binding) {
+        const std::string serial = g_physicalTarget ? NormalizeSerialForComparison(g_physicalTarget->serial) : "";
+        const std::string context = "NothingThere tripwire device v1/" + serial;
+        return nthcrypto::ComputeHmac(key, nthmem::Bytes(context.begin(), context.end()), binding);
+    }
+
+    bool PersistMarker(const nthtripwire::Marker& marker) {
+        for (const auto sector : nthtripwire::MarkerSectors(image_.SectorCount())) {
+            if (!image_.Write(sector, reinterpret_cast<const std::uint8_t*>(&marker)) || !image_.Flush()) return false;
+            nthtripwire::Marker check{};
+            if (!image_.Read(sector, reinterpret_cast<std::uint8_t*>(&check)) ||
+                std::memcmp(&marker, &check, sizeof(marker)) != 0) return false;
+        }
+        return true;
+    }
+
+public:
 
     bool Mkdir(const std::string& rawPath) {
         const auto path = NormalizePath(rawPath);
@@ -484,46 +592,69 @@ public:
         return PutMany({{source, rawPath}});
     }
 
-    bool PutTripwire(const std::string& source, const std::string& rawPath, unsigned minutes = 0) {
-        if (minutes > kMaxTripwireMinutes || image_.IsPhysical() != (minutes > 0) ||
-            (minutes > 0 && !encrypted_)) {
-            std::cerr << "Timed tripwires require an encrypted physical vault. Image tripwires use simulation.\n";
+    bool GenerateTripwire(const std::string& rawPath) {
+        if (!image_.IsPhysical() || !encrypted_) {
+            std::cerr << "Tripwire creation requires an open encrypted physical vault.\n";
             return false;
         }
-        return PutMany({{source, rawPath}}, true, minutes);
-    }
-
-    unsigned TripwireMinutes(const std::string& rawPath) const {
-        const auto path = NormalizePath(rawPath);
-        if (!image_.IsPhysical() || !path) return 0;
-        const auto found = nodes_.find(*path);
-        return found == nodes_.end() ? 0 : found->second.tripwireMinutes;
-    }
-
-    unsigned ExportTripwireMinutes() const {
-        if (!image_.IsPhysical()) return 0;
-        unsigned minutes = 0;
-        for (const auto& entry : nodes_) minutes = std::max(minutes, entry.second.tripwireMinutes);
-        return minutes;
-    }
-
-    bool SimulateTripwire(const std::string& rawPath) {
         const auto path = NormalizePath(rawPath);
         if (!path) return BadPath();
-        const auto found = nodes_.find(*path);
-        if (image_.IsPhysical() || found == nodes_.end() || !found->second.tripwire) {
-            std::cerr << "Select a tripwire file in a disposable NothingThere image.\n";
+        if (nodes_.count(*path)) {
+            std::cerr << "The bait file name is already in use. Choose another name.\n";
             return false;
         }
-        nthmem::Bytes bait;
-        if (!ReadNodeData(found->second, bait, true)) return false;
-        ReportTripwireAccess(found->second, *path, "simulate");
-        // The region represents a disposable HPA in RAM. Its bytes are never written to the image.
-        nthmem::Bytes simulatedRegion(1024 * 1024, 0xa5);
-        nthcrypto::Wipe(simulatedRegion);
-        if (std::any_of(simulatedRegion.begin(), simulatedRegion.end(), [](auto byte) { return byte != 0; })) return false;
-        std::cout << "SIMULATION PASS - all 1048576 bytes of the simulated HPA are zero. The source image was opened read-only.\n";
+        if (!DirectoryExists(ParentPath(*path))) return false;
+        constexpr std::uint32_t minimumBytes = 1024, maximumBytes = 16 * 1024;
+        const auto available = std::min<std::uint64_t>(maximumBytes, FreeSectors(FreeExtents()) * kSectorSize);
+        if (available < minimumBytes) return NoSpace();
+        const auto span = static_cast<std::uint32_t>(available) - minimumBytes + 1;
+        const auto limit = UINT32_MAX - UINT32_MAX % span;
+        std::uint32_t sample{};
+        do {
+            if (!nthcrypto::Random(&sample, sizeof(sample))) return false;
+        } while (sample >= limit);
+        const auto size = minimumBytes + sample % span;
+        nthmem::Bytes entropy(size), content(size);
+        if (!nthcrypto::Random(entropy.data(), entropy.size())) return false;
+        constexpr std::array<std::string_view, 8> sentences{
+            "Review the current notes before the next meeting.\r\n",
+            "The working copy contains the latest revisions.\r\n",
+            "Confirm the dates and descriptions in the final draft.\r\n",
+            "Keep related items together for the next review.\r\n",
+            "The remaining details will be updated after discussion.\r\n",
+            "Check that each section includes the required information.\r\n",
+            "The reference material is arranged in the same order.\r\n",
+            "Record any outstanding questions for follow-up.\r\n\r\n"};
+        constexpr std::string_view heading = "Notes\r\n\r\n";
+        std::copy(heading.begin(), heading.end(), content.begin());
+        std::size_t offset = heading.size(), choice = 0;
+        while (offset < content.size()) {
+            const auto sentence = sentences[entropy[choice++] % sentences.size()];
+            const auto bytes = std::min(sentence.size(), content.size() - offset);
+            std::copy_n(sentence.begin(), bytes, content.begin() + offset);
+            offset += bytes;
+        }
+        content[size - 2] = '\r'; content[size - 1] = '\n';
+        auto updated = nodes_;
+        auto& node = updated[*path];
+        node = Node{false, 0, size, Crc32(content.data(), content.size()), Now(), {}};
+        node.tripwire = true;
+        if (super_.version == kEncryptedVersion && !EncryptFileData(node, content)) return false;
+        if (!Commit(std::move(updated), {{*path, std::move(content)}})) return false;
+        std::cout << "Generated tripwire: " << size << " bytes at " << *path << "\n";
         return true;
+    }
+
+    bool IsDestructiveTripwire(const std::string& rawPath) const {
+        const auto path = NormalizePath(rawPath);
+        if (!image_.IsPhysical() || !path) return false;
+        const auto found = nodes_.find(*path);
+        return found != nodes_.end() && found->second.tripwire;
+    }
+
+    bool ExportTriggersTripwire() const {
+        return image_.IsPhysical() && std::any_of(nodes_.begin(), nodes_.end(),
+            [](const auto& entry) { return entry.second.tripwire; });
     }
 
     bool PutMany(const std::vector<std::pair<std::string, std::string>>& files, bool createTripwire = false,
@@ -544,11 +675,11 @@ public:
             if (!path) return BadPath();
             if (!DirectoryExists(ParentPath(*path))) return false;
             if (createTripwire && nodes_.count(*path)) {
-                std::cerr << "Tripwire destination already exists. Choose a new path.\n";
+                std::cerr << "The bait file name is already in use. Choose another name.\n";
                 return false;
             }
             if (!destinations.insert(*path).second || (nodes_.count(*path) && nodes_[*path].directory)) {
-                std::cerr << "Duplicate destination or a directory exists at the file path. No files imported.\n";
+                std::cerr << "The destination name is duplicated or belongs to a folder. No files imported.\n";
                 return false;
             }
             PendingPut item;
@@ -617,7 +748,6 @@ public:
         }
         nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
-        ReportTripwireAccess(found->second, *path, "export");
         std::ofstream stream;
         stream.rdbuf()->pubsetbuf(nullptr, 0);
         stream.open(output, std::ios::binary | std::ios::trunc);
@@ -679,12 +809,11 @@ public:
             return false;
         }
         if (found->second.dataSize > kMaxTextBytes) {
-            std::cerr << "Text preview is limited to 1 MiB. Export the file instead.\n";
+            std::cerr << "This text file exceeds the 1 MiB editor limit. Use Export copy.\n";
             return false;
         }
         nthmem::Bytes data;
         if (!ReadNodeData(found->second, data, true)) return false;
-        ReportTripwireAccess(found->second, *path, forEditor ? "edit" : "preview");
         if (std::find(data.begin(), data.end(), static_cast<std::uint8_t>(0)) !=
             data.end()) {
             std::cerr << "The selected file contains NUL bytes and is not treated as text. "
@@ -746,7 +875,7 @@ public:
             const std::string prefix = *path + "/";
             for (const auto& item : nodes_) {
                 if (item.first.rfind(prefix, 0) == 0) {
-                    std::cerr << "Directory is not empty.\n";
+                    std::cerr << "Folder is not empty.\n";
                     return false;
                 }
             }
@@ -835,7 +964,7 @@ private:
         if (path == "/") return true;
         const auto found = nodes_.find(path);
         if (found == nodes_.end() || !found->second.directory) {
-            std::cerr << "Parent directory does not exist: " << path << "\n";
+            std::cerr << "Parent folder does not exist: " << path << "\n";
             return false;
         }
         return true;
@@ -1388,15 +1517,16 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere encrypted filesystem v0.8.4\n\n"
+    std::cout << "NothingThere filesystem v0.9.2\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
-              << "Timed tripwire command: create-lock-tripwire SOURCE_FILE /STORE/PATH MINUTES\n"
+              << "Existing unencrypted vault access: --legacy-no-password --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
+              << "Destructive tripwire command: create-erase-tripwire /STORE/PATH (generated text, random 1-16 KiB)\n"
+              << "Recovery command: erase-tripwire (physical target and vault password required)\n"
+              << "Reading or exporting physical bait requests verified erasure of the complete vault.\n"
               << "Image usage:\n"
               << "  " << executable << " create IMAGE SIZE_MIB\n"
               << "  " << executable << " mkdir IMAGE /PATH\n"
               << "  " << executable << " put IMAGE SOURCE_FILE /STORE/PATH\n"
-              << "  " << executable << " create-tripwire IMAGE SOURCE_FILE /STORE/PATH\n"
-              << "  " << executable << " simulate-tripwire IMAGE /STORE/PATH\n"
               << "  " << executable << " put-many IMAGE SOURCE_FILE /STORE/PATH [SOURCE_FILE /STORE/PATH ...]\n"
               << "  " << executable << " get IMAGE /STORE/PATH OUTPUT_FILE\n"
               << "  " << executable << " show IMAGE /STORE/PATH\n"
@@ -1408,13 +1538,17 @@ void Usage(const char* executable) {
 
 } // namespace
 
-#ifndef NTH_STORE_TESTING
+#if !defined(NTH_STORE_TESTING) || defined(NTH_STORE_COMMAND_TESTING)
 int main(int argc, char** argv) {
+    nthcrypto::Wipe(g_storePassword);
+    g_storePassword.clear();
+    g_allowLegacyPhysicalAccess = false;
+    g_allowLegacyCloseVerification = false;
     // Avoid CRT pipe buffers retaining copies of passwords and editor drafts.
     setvbuf(stdin, nullptr, _IONBF, 0);
     setvbuf(stdout, nullptr, _IONBF, 0);
     struct PasswordCleanup {
-        ~PasswordCleanup() { nthcrypto::Wipe(g_storePassword); }
+        ~PasswordCleanup() { nthcrypto::Wipe(g_storePassword); g_storePassword.clear(); }
     } passwordCleanup;
 
     std::vector<std::string> normalizedArguments;
@@ -1423,7 +1557,8 @@ int main(int argc, char** argv) {
     if (normalizedArguments.size() > 1 && normalizedArguments[1] == "--password-stdin") {
         passwordFromStdin = true;
         normalizedArguments.erase(normalizedArguments.begin() + 1);
-    } else if (normalizedArguments.size() > 1 && normalizedArguments[1] == "--legacy-no-password") {
+    } else if (normalizedArguments.size() > 1 &&
+               (normalizedArguments[1] == "--no-password" || normalizedArguments[1] == "--legacy-no-password")) {
         g_allowLegacyPhysicalAccess = true;
         normalizedArguments.erase(normalizedArguments.begin() + 1);
     }
@@ -1452,7 +1587,7 @@ int main(int argc, char** argv) {
             std::cerr << "The vault password must contain between 12 and 1024 UTF-8 bytes.\n";
             return 1;
         }
-    } else {
+    } else if (!g_allowLegacyPhysicalAccess) {
         DWORD required = GetEnvironmentVariableA("NTH_VAULT_PASSWORD", nullptr, 0);
         if (required > 1 && required <= 1025) {
             std::vector<char> secret(required);
@@ -1476,14 +1611,14 @@ int main(int argc, char** argv) {
             if (number > 63 || mib == 0 || mib > 131071 || std::string(argv[6]).empty()) return 1;
             g_physicalTarget = PhysicalStoreTarget{static_cast<unsigned>(number), mib, argv[6]};
             if (g_storePassword.empty() && !g_allowLegacyPhysicalAccess) {
-                std::cerr << "Direct HPA storage requires --password-stdin.\n";
+                std::cerr << "Enter a vault password. Use --legacy-no-password only for existing unencrypted vaults.\n";
                 return 1;
             }
             rewritten = {argv[0], argv[7], "physical HPA storage"};
             for (int i = 8; i < argc; ++i) rewritten.emplace_back(argv[i]);
             if (rewritten[1] == "create") {
-                if (g_allowLegacyPhysicalAccess) {
-                    std::cerr << "New physical vaults require an encryption password. Blank-password mode is only for existing legacy vaults.\n";
+                if (g_allowLegacyPhysicalAccess || g_storePassword.empty()) {
+                    std::cerr << "New vault creation requires an encryption password. Blank access is only for existing unencrypted vaults.\n";
                     return 1;
                 }
                 rewritten.push_back(size);
@@ -1502,17 +1637,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string command = argv[1];
-    const bool simulateTripwire = command == "simulate-tripwire";
-    if (command == "create-tripwire" || simulateTripwire) {
-        const std::string path = argv[2];
-        constexpr DWORD invalidAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT;
-        const DWORD attributes = GetFileAttributesA(path.c_str());
-        if (argc != (simulateTripwire ? 4 : 5) || g_physicalTarget || path.rfind(R"(\\.\)", 0) == 0 ||
-            path.rfind(R"(\\?\)", 0) == 0 || attributes == INVALID_FILE_ATTRIBUTES ||
-            (attributes & invalidAttributes)) {
-            std::cerr << "Tripwire commands require an existing disposable NothingThere image file.\n";
-            return 1;
-        }
+    constexpr std::array<std::string_view, 15> commands{"create", "erase-tripwire", "export-stream", "mkdir", "put",
+        "create-erase-tripwire", "put-many", "get", "show", "edit-text", "save-text", "delete", "rename", "list", "verify"};
+    if (std::find(commands.begin(), commands.end(), command) == commands.end()) {
+        std::cerr << "Unknown command.\n";
+        return 1;
+    }
+    if ((command == "create-erase-tripwire" || command == "erase-tripwire") && !g_physicalTarget) {
+        std::cerr << "Tripwire commands require a physical vault target.\n";
+        return 1;
     }
     // Read the whole draft before opening the target or emitting ATA diagnostics.
     // A short pipe write must never publish a truncated edit.
@@ -1543,31 +1676,24 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!store.Open(argv[2], simulateTripwire)) return 2;
-    if (simulateTripwire) return store.SimulateTripwire(argv[3]) ? 0 : 3;
-    unsigned lockMinutes = 0;
-    if (command == "export-stream" && argc == 3) lockMinutes = store.ExportTripwireMinutes();
+    if (command == "erase-tripwire" && argc == 3 && g_physicalTarget)
+        return store.ErasePendingTripwire(argv[2]) ? 0 : 3;
+    if (!store.Open(argv[2])) return 2;
+    bool tripwireTriggered = false;
+    if (command == "export-stream" && argc == 3) tripwireTriggered = store.ExportTriggersTripwire();
     if (((command == "show" || command == "edit-text") && argc == 4) ||
-        (command == "get" && argc == 5)) lockMinutes = store.TripwireMinutes(argv[3]);
-    if (lockMinutes) {
-        std::cerr << "NTH_TRIPWIRE_LOCK " << lockMinutes << '\n';
-        return kTripwireLockExitCode;
+        (command == "get" && argc == 5)) tripwireTriggered = store.IsDestructiveTripwire(argv[3]);
+    if (tripwireTriggered) {
+        if (!store.ArmTripwireErasure()) return 3;
+        std::cerr << "NTH_TRIPWIRE_ERASE\n";
+        return kTripwireEraseExitCode;
     }
     if (command == "export-stream" && argc == 3)
         return store.ExportStream(GetStdHandle(STD_OUTPUT_HANDLE)) ? 0 : 3;
     if (command == "mkdir" && argc == 4) return store.Mkdir(argv[3]) ? 0 : 3;
     if (command == "put" && argc == 5) return store.Put(argv[3], argv[4]) ? 0 : 3;
-    if (command == "create-tripwire" && argc == 5) {
-        if (!store.PutTripwire(argv[3], argv[4])) return 3;
-        std::cout << "Tripwire created.\n";
-        return 0;
-    }
-    if (command == "create-lock-tripwire" && argc == 6 && g_physicalTarget) {
-        const std::string duration = argv[5];
-        if (duration.empty() || duration.size() > 5 || duration.find_first_not_of("0123456789") != std::string::npos) return 1;
-        const auto minutes = std::stoul(duration);
-        if (!minutes || minutes > kMaxTripwireMinutes) return 1;
-        return store.PutTripwire(argv[3], argv[4], static_cast<unsigned>(minutes)) ? 0 : 3;
+    if (command == "create-erase-tripwire" && argc == 4 && g_physicalTarget) {
+        return store.GenerateTripwire(argv[3]) ? 0 : 3;
     }
     if (command == "put-many" && argc >= 5 && (argc - 3) % 2 == 0) {
         std::vector<std::pair<std::string, std::string>> files;

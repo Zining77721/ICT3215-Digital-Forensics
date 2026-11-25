@@ -10,13 +10,20 @@ This procedure demonstrates four separate claims:
 It does not claim that the HPA or NothingThere format is invisible. NTHFS3 file
 paths, logical sizes, timestamps and allocation metadata are currently visible.
 
+This procedure applies to password-protected NTHFS3 vaults. New HPA vaults
+require a password; blank-password creation is rejected before any disk changes.
+Existing unencrypted NTHFS1 v1/v2 vaults can still be opened with a blank password.
+Confidentiality claims do not apply to those older vaults. The software tests
+check encrypted creation, blank-password rejection, existing legacy access,
+and rejection of blank access to an encrypted vault.
+
 ## Before the hardware test
 
 - Use only the disposable SATA disk and the ATA-pass-through reader already
   validated for this project.
 - Keep the normal Windows source file on another disk.
 - If the HPA contains an older NTHFS1 vault, export anything needed and use
-  **Destroy & reclaim** first. Old vaults are not encrypted automatically.
+  **Erase & reclaim** first. Old vaults are not encrypted automatically.
 - Record the selected PhysicalDrive number, ATA model and ATA serial shown by
   **Test ATA**. Stop if any identity differs from the disposable test disk.
 - Choose a unique password of at least 12 printable English/ASCII characters. A longer multi-word
@@ -29,7 +36,7 @@ paths, logical sizes, timestamps and allocation metadata are currently visible.
    Save the PASS output with the ATA model and serial.
 3. Choose the HPA size and run **Plan / shrink check**. Continue only after
    `PLAN VERDICT: READY`.
-4. Select **Prepare HPA storage**. Enter and confirm the new password. The create
+4. Select **Create vault**. Enter and confirm the new password. The create
    output must state `encryption: AES-256-GCM (password required)`.
 5. Create a small test file on another disk containing a unique marker, for
    example `NTH-SECRET-7F4C19-DO-NOT-APPEAR-IN-RAW-HPA`. Import it. A PDF, PNG or
@@ -44,11 +51,11 @@ paths, logical sizes, timestamps and allocation metadata are currently visible.
    ```
 
    The hashes must be identical.
-8. Select **Close & conceal HPA** and wait until the app reports that ATA and
+8. Select **Close & hide vault** and wait until the app reports that ATA and
    Windows capacity were verified and the normal NTFS volume is online.
-9. Select **Open HPA files**. Enter a deliberately wrong password. Opening must
+9. Select **Open vault**. Enter a deliberately wrong password. Opening must
    fail with the generic unlock/damage message and must not show or export files.
-10. Select **Open HPA files** again and enter the correct password. Verification,
+10. Select **Open vault** again and enter the correct password. Verification,
     preview and export must succeed. Close and conceal again after the test.
 
 ## Raw-byte content test

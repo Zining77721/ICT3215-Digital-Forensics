@@ -77,8 +77,15 @@ function Extract-Private7z([string]$ArchivePath,[string]$OutputDirectory,[string
     return $inner
 }
 function Check-OuterWrongPasswordRejected([string]$ArchivePath,[string]$WrongPassword) {
-    $messages=& $sevenZip l $ArchivePath ("-p$WrongPassword") -bd -bb0 2>&1
-    Check ($LASTEXITCODE -ne 0) 'Private 7z exposed its header with the wrong password'
+    $previousPreference=$ErrorActionPreference
+    try {
+        # Windows PowerShell turns expected native stderr into ErrorRecords.
+        # Inspect the exit code rather than stopping before the rejection assertion.
+        $ErrorActionPreference='Continue'
+        $messages=& $sevenZip l $ArchivePath ("-p$WrongPassword") -bd -bb0 2>&1
+        $code=$LASTEXITCODE
+    } finally { $ErrorActionPreference=$previousPreference }
+    Check ($code -ne 0) 'Private 7z exposed its header with the wrong password'
     Check (-not (($messages | Out-String).Contains('Protected contents.zip'))) 'Wrong password revealed the outer archive entry'
 }
 

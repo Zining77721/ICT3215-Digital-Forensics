@@ -75,7 +75,7 @@ int main() {
         Check(diagnostics.str().find("NTH_DIRECT_SESSION_INVALID") != std::string::npos &&
               diagnostics.str().find("NTH_SESSION_NEEDS_OPEN") != std::string::npos &&
               diagnostics.str().find("ATA current sectors: 6144") != std::string::npos &&
-              diagnostics.str().find("Use Open HPA files again") != std::string::npos,"concealment refusal lacked recovery diagnostics");
+              diagnostics.str().find("Use Open vault again") != std::string::npos,"concealment refusal lacked recovery diagnostics");
         fixtureCurrent = 8192;
         fixtureNative.reset(); diagnostics.str("");
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,"unknown native maximum was accepted");

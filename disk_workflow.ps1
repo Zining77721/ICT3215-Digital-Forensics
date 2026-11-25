@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Plan', 'Prepare', 'Create', 'Open', 'Close', 'Online', 'Destroy')][string]$Action = 'Plan',
+    [ValidateSet('Plan', 'Prepare', 'Create', 'Open', 'Close', 'Online', 'DetectDestroy', 'Destroy', 'TripwireErase')][string]$Action = 'Plan',
     [ValidateRange(0,63)][int]$DiskNumber = 0,
     [ValidateRange(1,131071)][UInt64]$SizeMiB = 64,
     [string]$AtaSerial = '',
@@ -10,8 +10,8 @@ param(
     [ValidateRange(0,999)][int]$MaxUnlockAttempts = 0,
     [ValidateRange(0,10080)][int]$LockoutMinutes = 0,
     [ValidateRange(0,10080)][int]$AttemptWindowMinutes = 0,
-    [ValidateRange(0,10080)][int]$TripwireMinutes = 0,
-    [ValidatePattern('^[0-9A-F]{64}$')][string]$TripwireTarget
+    [ValidatePattern('^[0-9A-F]{64}$')][string]$TripwireTarget,
+    [ValidatePattern('^[0-9A-F]{64}$')][string]$DestroyTarget
 )
 
 # Windows Storage handles NTFS relocation and partition resizing together.
@@ -22,11 +22,12 @@ $script:VaultPassword = ''
 $script:LegacyNoPassword = $false
 if ($PasswordStdin) {
     $script:VaultPassword = [Console]::In.ReadLine()
-    if ([string]::IsNullOrEmpty($script:VaultPassword)) {
+    if ($null -eq $script:VaultPassword) { throw 'Vault password input is missing.' }
+    if ($script:VaultPassword.Length -eq 0) {
         if ($Action -eq 'Create') { throw 'New vault creation requires an encryption password.' }
         $script:LegacyNoPassword = $true
     } elseif ($script:VaultPassword.Length -lt 12 -or $script:VaultPassword.Length -gt 128) {
-        throw 'A valid encrypted-vault password is required.'
+        throw 'Use a vault password of 12 to 128 characters.'
     }
 }
 
@@ -63,6 +64,10 @@ function Invoke-NthBackend {
         $failure.Data['BackendExitCode'] = $LASTEXITCODE
         $failure.Data['PasswordRejected'] = $Store -and ($LASTEXITCODE -eq 2) -and
             (@($output | Where-Object { "$_" -ceq 'NTH_PASSWORD_REJECTED' }).Count -gt 0)
+        $failure.Data['TripwirePending'] = $Store -and
+            (@($output | Where-Object { "$_" -ceq 'NTH_TRIPWIRE_ERASE_PENDING' }).Count -gt 0)
+        $failure.Data['VaultHeaderMissing'] = $Store -and ($LASTEXITCODE -eq 2) -and
+            (@($output | Where-Object { "$_" -ceq 'No valid vault header found.' }).Count -gt 0)
         throw $failure
     }
     return $output
@@ -74,7 +79,11 @@ function Get-NthState {
     $state = @($lines | Where-Object { $_ -match '^NTH_STATE [0-9]+ [0-9]+$' })
     if ($state.Count -ne 1) { throw 'No unambiguous ATA state was returned.' }
     $parts = $state[0].Split(' ')
-    [pscustomobject]@{ Native = [UInt64]$parts[1] * 512; Current = [UInt64]$parts[2] * 512 }
+    $marker = @($lines | Where-Object { $_ -cmatch '^NTH_TRIPWIRE_REGION_MIB [0-9]+$' })
+    if ($marker.Count -gt 1) { throw 'Ambiguous tripwire discovery anchor.' }
+    $markerMiB = if ($marker.Count) { [UInt64]$marker[0].Split(' ')[1] } else { [UInt64]0 }
+    if ($markerMiB -gt 131071) { throw 'Invalid tripwire discovery size.' }
+    [pscustomobject]@{ Native = [UInt64]$parts[1] * 512; Current = [UInt64]$parts[2] * 512; TripwireMiB = $markerMiB }
 }
 
 function Get-GuardedDisk {
@@ -107,6 +116,34 @@ function Get-SessionTarget {
     } finally { $sha.Dispose() }
 }
 
+function Get-OpenHintPath([string]$Serial) {
+    (Get-HpaPolicyPath $Serial) -replace '\.json$', '-open.json'
+}
+
+function Read-OpenHint {
+    param([string]$Serial, [string]$Identity, [UInt64]$NativeBytes)
+    $path = Get-OpenHintPath $Serial
+    if (!(Test-Path -LiteralPath $path)) { return $null }
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($record.Version -ne 1 -or $record.AtaSerial -cne $Serial.Trim().ToUpperInvariant() -or
+        $record.Identity -cne $Identity -or [UInt64]$record.NativeBytes -ne $NativeBytes -or
+        [UInt64]$record.HiddenMiB -lt 1 -or [UInt64]$record.HiddenMiB -gt 131071 -or
+        [UInt64]$record.HiddenMiB * 1MB -ge $NativeBytes) {
+        throw 'Saved Open recovery hint does not match this drive or has an invalid size.'
+    }
+    return $record
+}
+
+function Write-OpenHint {
+    param([string]$Serial, [string]$Identity, [UInt64]$NativeBytes, [UInt64]$HiddenMiB)
+    # Preserve a location candidate before volatile exposure, including when no
+    # persistent-policy receipt exists. This is neither authentication nor proof
+    # of a persistent SET MAX command, and is used only by Open verification.
+    Write-AtomicJson (Get-OpenHintPath $Serial) ([ordered]@{ Version=1;
+        AtaSerial=$Serial.Trim().ToUpperInvariant(); Identity=$Identity;
+        NativeBytes=$NativeBytes; HiddenMiB=$HiddenMiB })
+}
+
 function Read-HpaPolicy {
     param([string]$Serial, [string]$Identity, [UInt64]$NativeBytes)
     $path = Get-HpaPolicyPath $Serial
@@ -117,7 +154,7 @@ function Read-HpaPolicy {
         $record.Exposed -isnot [bool] -or
         $record.Mode -notin @('Hidden','Native') -or [UInt64]$record.HiddenMiB -gt 131071 -or
         ($record.Mode -eq 'Hidden' -and ([UInt64]$record.HiddenMiB -lt 1 -or [UInt64]$record.HiddenMiB * 1MB -ge $NativeBytes))) {
-        throw 'Saved HPA policy does not match this drive. No persistent setting was inferred; review the policy record.'
+        throw 'Saved HPA policy does not match this drive. Check the saved record before retrying.'
     }
     if ($record.PSObject.Properties.Name -contains 'ReclaimMiB') {
         if ([UInt64]$record.ReclaimMiB -gt 131071 -or
@@ -137,6 +174,10 @@ function Write-HpaPolicy {
     $record = [ordered]@{ Version=1; AtaSerial=$Serial.Trim().ToUpperInvariant(); Identity=$Identity;
         NativeBytes=$NativeBytes; HiddenMiB=$HiddenMiB; Mode=$Mode; Exposed=$Exposed; ReclaimMiB=$ReclaimMiB; Time=[DateTime]::UtcNow.ToString('o') }
     Write-AtomicJson $path $record
+    if (!$Exposed) {
+        $hintPath = Get-OpenHintPath $Serial
+        if (Test-Path -LiteralPath $hintPath) { Remove-Item -LiteralPath $hintPath -ErrorAction Stop }
+    }
 }
 
 function Write-AtomicJson($Path, $Record) {
@@ -184,19 +225,16 @@ function Get-UnlockTime {
     [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 }
 
-function Read-TripwireLock($Path, $Target) {
+function Read-TripwireErasure($Path, [string]$Identity, [UInt64]$NativeBytes) {
     if (!(Test-Path -LiteralPath $Path)) { return $null }
     $record = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    if ($record.Version -ne 1 -or $record.Target -cne $Target -or
-        ($record.Until -isnot [int] -and $record.Until -isnot [long]) -or $record.Until -le 0) {
-        throw 'Saved tripwire lock belongs to a different vault or is invalid.'
+    if ($record.Version -ne 1 -or [UInt64]$record.SizeMiB -lt 1 -or [UInt64]$record.SizeMiB -gt 131071 -or
+        [UInt64]$record.SizeMiB * 1MB -ge $NativeBytes -or
+        $record.Target -cne (Get-SessionTarget $Identity $NativeBytes ([UInt64]$record.SizeMiB)) -or
+        $record.Stage -notin @('Erasing','Erased')) {
+        throw 'Saved tripwire erasure belongs to a different vault or is invalid.'
     }
     return $record
-}
-
-function Show-TripwireLock([long]$Until) {
-    $local = [DateTimeOffset]::FromUnixTimeSeconds($Until).ToLocalTime()
-    Write-Host "Tripwire lock until $($local.ToString('yyyy-MM-dd HH:mm:ss zzz'))."
 }
 
 function Assert-UnlockAvailable($Policy) {
@@ -244,7 +282,7 @@ function Confirm-VaultAccess($Arguments, $Path, $Policy) {
 }
 
 function Get-DetectedVaultSize {
-    param($Ata, $Policy)
+    param($Ata, $Policy, $OpenHint = $null)
     if ($Ata.Current -gt $Ata.Native) { throw 'Invalid ATA capacity; HPA size cannot be detected.' }
     $bytes = $Ata.Native - $Ata.Current
     if ($bytes -gt 0) {
@@ -253,15 +291,51 @@ function Get-DetectedVaultSize {
         }
         $size = [UInt64]($bytes / 1MB)
         if ($Policy -and $Policy.Mode -eq 'Hidden' -and [UInt64]$Policy.HiddenMiB -ne $size) {
-            throw 'The active HPA size conflicts with the saved HPA storage record. No size was inferred.'
+            throw "HPA size mismatch: drive $size MiB, saved $($Policy.HiddenMiB) MiB. No disk changes were made."
         }
         return $size
     }
     # Native capacity may still be exposed after an interrupted editing session.
     # Read-HpaPolicy has already bound this record to serial, Windows identity
     # and native capacity. The filesystem must still verify before Open succeeds.
+    if ($Ata.TripwireMiB -gt 0) {
+        if ($Policy -and $Policy.Mode -eq 'Hidden' -and [UInt64]$Policy.HiddenMiB -ne $Ata.TripwireMiB) {
+            throw 'The tripwire discovery anchor conflicts with the saved HPA size.'
+        }
+        # This is only a location hint. The storage backend blocks access and
+        # authenticates the actual marker before any destructive recovery.
+        return [UInt64]$Ata.TripwireMiB
+    }
     if ($Policy -and $Policy.Mode -eq 'Hidden') { return [UInt64]$Policy.HiddenMiB }
-    throw 'Cannot detect the HPA size: no active HPA or matching saved HPA storage record. No disk changes were made.'
+    if ($OpenHint) { return [UInt64]$OpenHint.HiddenMiB }
+    throw 'Cannot detect the HPA size. No active HPA or matching saved record. No disk changes were made.'
+}
+
+function Get-DetectedDestroySize {
+    param($Ata, $Policy, $EraseReceipt)
+    if ($Ata.Current -gt $Ata.Native) { throw 'Invalid ATA capacity; HPA size cannot be detected.' }
+    $pending = $Policy -and ($Policy.PSObject.Properties.Name -contains 'ReclaimMiB') -and $Policy.ReclaimMiB -gt 0
+    if ($pending) {
+        if ($Ata.Current -ne $Ata.Native -or $EraseReceipt) {
+            throw 'Pending reclamation conflicts with the current HPA or erasure state. No size was inferred.'
+        }
+        return [UInt64]$Policy.ReclaimMiB
+    }
+    if ($EraseReceipt) {
+        $size = [UInt64]$EraseReceipt.SizeMiB
+        if (($Policy -and $Policy.Mode -eq 'Hidden' -and [UInt64]$Policy.HiddenMiB -ne $size) -or
+            ($Ata.Current -ne $Ata.Native -and $Ata.Native - $Ata.Current -ne $size * 1MB)) {
+            throw 'Pending erasure conflicts with the current or saved HPA size. No size was inferred.'
+        }
+        return $size
+    }
+    if ($Ata.Current -lt $Ata.Native -or ($Policy -and $Policy.Mode -eq 'Hidden')) {
+        # Do not use Open hints or unauthenticated tripwire discovery anchors as
+        # the sole authority for erasure of an already exposed disk.
+        $capacity = [pscustomobject]@{ Current=$Ata.Current; Native=$Ata.Native; TripwireMiB=0 }
+        return Get-DetectedVaultSize $capacity $Policy
+    }
+    throw 'Cannot safely detect the HPA size for erasure. No active HPA or matching saved reservation. Reconnect drive power, or open and close the vault successfully, then retry. An Open recovery hint alone is not enough to authorize erasure.'
 }
 
 function Sync-DiskCapacity {
@@ -300,7 +374,7 @@ function Sync-PersistentCapacity {
     # cycle. Routine Open/Online, partial writes and rejected SET MAX never reach it.
     $policy = Read-HpaPolicy $Serial $Identity $NativeBytes
     $allowed = $policy -and !$policy.Exposed -and (
-        ($Operation -eq 'Close' -and $policy.Mode -eq 'Hidden' -and
+        ($Operation -in @('Close','TripwireErase') -and $policy.Mode -eq 'Hidden' -and
             [UInt64]$policy.HiddenMiB -eq $HiddenMiB -and $ExpectedBytes -eq $NativeBytes-$HiddenMiB*1MB) -or
         ($Operation -eq 'Destroy' -and $policy.Mode -eq 'Native' -and $ExpectedBytes -eq $NativeBytes))
     if (!$allowed) { throw 'Automatic USB refresh refused: no matching accepted persistent capacity setting.' }
@@ -309,7 +383,7 @@ function Sync-PersistentCapacity {
         throw 'Automatic USB refresh refused: disk must remain offline with the expected ATA boundary.'
     }
     Save-WorkflowStage $Number.Value $Serial $Operation 'Cycling selected USB storage port to refresh capacity' $HiddenMiB
-    Write-Host 'Attempting one automatic USB port cycle. The disk can disappear briefly and return with a different number.'
+    Write-Host 'Refreshing the USB connection. The drive may return with a different disk number.'
     try {
         Invoke-NthBackend -Arguments @('--cycle-usb','--disk',"$($Number.Value)",'--serial',$Serial,'--expected-bytes',"$ExpectedBytes") `
             -InputText "CYCLE USB PHYSICALDRIVE$($Number.Value)" | Write-Host
@@ -375,7 +449,7 @@ function Sync-WithReconnectWait {
     catch { if (!$Wait -or $_.Exception.Data['BackendExitCode'] -notin @(106,107)) { throw } }
     Save-WorkflowStage $Number.Value $Serial $Operation 'Waiting for physical reconnect; will resume automatically' $HiddenMiB
     Write-Host 'NTH_WAIT_RECONNECT'
-    Write-Host 'Disconnect drive power and reconnect it now. Waiting up to 60 seconds; the same operation will resume automatically after identity/capacity verification. Do not press Destroy again.'
+    Write-Host 'Reconnect drive power within 60 seconds. Leave the app open; this operation will resume automatically. Do not start another erase.'
     $verified = Wait-VerifiedCapacity $Number $Serial $Identity $ExpectedBytes $NativeBytes 60 60 1000
     Write-Host 'Physical reconnect verified; resuming the current operation automatically.'
     return $verified
@@ -456,25 +530,62 @@ function Save-WorkflowStage {
 }
 
 function Invoke-VaultWorkflowCore {
-    param([ValidateSet('Plan','Prepare','Create','Open','Close','Online','Destroy')][string]$Operation,
+    param([ValidateSet('Plan','Prepare','Create','Open','Close','Online','DetectDestroy','Destroy','TripwireErase')][string]$Operation,
           [int]$Number, [UInt64]$HiddenMiB, [string]$Serial, [bool]$Approved, [bool]$Wait = $false,
           [string]$ResumeKey, [int]$MaxAttempts, [int]$CooldownMinutes, [int]$WindowMinutes,
-          [int]$BaitMinutes, [string]$BaitTarget)
+          [string]$BaitTarget, [string]$EraseTarget)
     if ([string]::IsNullOrWhiteSpace($Serial)) { throw 'Run Test ATA first; an exact ATA serial is required.' }
     if ($Number -lt 0 -or $Number -gt 63 -or
-        ($Operation -ne 'Open' -and ($HiddenMiB -lt 1 -or $HiddenMiB -gt 131071))) {
+        ($Operation -notin @('Open','DetectDestroy') -and ($HiddenMiB -lt 1 -or $HiddenMiB -gt 131071))) {
         throw 'Invalid disk number or HPA size.'
     }
-    if ($Operation -ne 'Plan' -and !$Approved) { throw 'This operation requires explicit confirmation.' }
+    if ($Operation -notin @('Plan','DetectDestroy') -and !$Approved) { throw 'This operation requires explicit confirmation.' }
     $initial = Get-GuardedDisk -Number $Number -Serial $Serial
     $identity = $initial.Disk.UniqueId
+    $wasOffline = [bool]$initial.Disk.IsOffline
+    if ($initial.Ata.TripwireMiB -gt 0 -and $Operation -in @('Plan','Prepare','Create')) {
+        throw 'This disk is marked for tripwire erasure. Finish recovery before preparing storage.'
+    }
     $changed = $false
     $wiped = $false
     $policy = Read-HpaPolicy $Serial $identity $initial.Ata.Native
+    if ($Operation -in @('Plan','Prepare','Create') -and (Test-Path -LiteralPath (Get-OpenHintPath $Serial))) {
+        throw 'An interrupted Open is recorded for this drive. Open the existing vault or finish recovery before preparing storage.'
+    }
+    $erasePath = (Get-HpaPolicyPath $Serial) -replace '\.json$', '-tripwire-erase.json'
+    $eraseReceipt = Read-TripwireErasure $erasePath $identity $initial.Ata.Native
+    if ($Operation -eq 'DetectDestroy' -or $EraseTarget) {
+        $detected = Get-DetectedDestroySize $initial.Ata $policy $eraseReceipt
+        if ($initial.Ata.TripwireMiB -gt 0 -and $initial.Ata.TripwireMiB -ne $detected) {
+            throw 'The tripwire discovery anchor conflicts with the detected HPA size. No size was inferred.'
+        }
+        $target = Get-SessionTarget $identity $initial.Ata.Native $detected
+        if ($Operation -eq 'DetectDestroy') {
+            Write-Host "Detected HPA reservation: $detected MiB. No disk changes were made."
+            Write-Host "NTH_DESTROY_SIZE_MIB $detected"
+            Write-Host "NTH_DESTROY_TARGET $target"
+            return
+        }
+        if ($HiddenMiB -ne $detected -or $EraseTarget -cne $target) {
+            throw 'Destruction target changed after detection. Detect and confirm the HPA size again. No disk changes were made.'
+        }
+    }
+    if ($eraseReceipt) {
+        if ($Operation -notin @('TripwireErase','Destroy','Close')) {
+            Write-Host 'NTH_TRIPWIRE_ERASE_PENDING'
+            throw 'Tripwire erasure is pending. Retry Close with the original size, or use Erase & reclaim to finish recovery.'
+        }
+        if ([UInt64]$eraseReceipt.SizeMiB -ne $HiddenMiB) { throw 'HPA size does not match the pending tripwire erasure.' }
+        if ($Operation -eq 'Close') {
+            # A retry must never verify the destroyed filesystem or return to editing.
+            $Operation = 'TripwireErase'
+            $BaitTarget = $eraseReceipt.Target
+        }
+    }
     $pendingReclaim = $policy -and ($policy.PSObject.Properties.Name -contains 'ReclaimMiB') -and [UInt64]$policy.ReclaimMiB -gt 0
     if ($pendingReclaim -and ($Operation -notin @('Destroy','Online') -or
         ($Operation -eq 'Destroy' -and [UInt64]$policy.ReclaimMiB -ne $HiddenMiB))) {
-        throw 'Reclamation is pending. Use Destroy & reclaim with the original size to resume without another erase.'
+        throw 'Reclamation is pending. Use Erase & reclaim with the original size to resume without another erase.'
     }
     if ($ResumeKey) {
         if ($Operation -ne 'Open' -or (Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB) -cne $ResumeKey) {
@@ -484,48 +595,86 @@ function Invoke-VaultWorkflowCore {
             throw 'Session recovery refused: the saved session was explicitly closed.'
         }
         Write-Host '[Open] Restoring the verified editing session for the pending file operation.'
-    } elseif ($Operation -eq 'Open') { $HiddenMiB = Get-DetectedVaultSize $initial.Ata $policy }
+    } elseif ($Operation -eq 'Open') {
+        $openHint = Read-OpenHint $Serial $identity $initial.Ata.Native
+        $HiddenMiB = Get-DetectedVaultSize $initial.Ata $policy $openHint
+    }
     $hiddenBytes = $HiddenMiB * 1MB
     $unlockPath = Get-UnlockPolicyPath $Serial
     $unlockTarget = Get-SessionTarget $identity $initial.Ata.Native $HiddenMiB
     $tripwirePath = (Get-HpaPolicyPath $Serial) -replace '\.json$', '-tripwire.json'
     $unlockPolicy = if ($Operation -in @('Open','Close')) { Read-UnlockPolicy $unlockPath $unlockTarget }
     if ($Operation -eq 'Open') {
-        $tripwireLock = Read-TripwireLock $tripwirePath $unlockTarget
-        if ($tripwireLock -and $tripwireLock.Until -gt (Get-UnlockTime)) {
-            Write-Host 'NTH_TRIPWIRE_LOCKED'
-            Show-TripwireLock $tripwireLock.Until
-            throw 'This vault is in a tripwire cooldown.'
-        }
         Assert-UnlockAvailable $unlockPolicy
     }
     if ($hiddenBytes -ge $initial.Ata.Native) { throw 'HPA storage must be smaller than the disk.' }
     if ($policy -and $policy.Mode -eq 'Hidden' -and [UInt64]$policy.HiddenMiB -ne $HiddenMiB) {
         if ($Operation -in @('Plan','Prepare','Create')) {
             $exposure = if ($policy.Exposed) { 'temporarily exposed and the disk may be offline' } else { 'concealed' }
-            throw "An existing $($policy.HiddenMiB) MiB HPA is recorded for this disk ($exposure). It cannot be overwritten with a different size. Open it, or set HPA size to $($policy.HiddenMiB) MiB and use Destroy & reclaim. After reclamation, choose any new size."
+            throw "An existing $($policy.HiddenMiB) MiB HPA is recorded for this drive ($exposure). Open it, or use Erase & reclaim before creating a replacement."
         }
-        throw 'HPA size does not match the saved persistent HPA. Enter its original size.'
-    }
-    if ($BaitMinutes) {
-        if ($BaitTarget -cne $unlockTarget -or !$initial.Disk.IsOffline -or
-            $initial.Ata.Current -ne $initial.Ata.Native) {
-            throw 'Tripwire lock refused because the original exposed vault session could not be verified.'
-        }
-        $prior = Read-TripwireLock $tripwirePath $unlockTarget
-        $until = (Get-UnlockTime) + $BaitMinutes * 60
-        if ($prior) { $until = [Math]::Max([long]$until, [long]$prior.Until) }
-        Write-AtomicJson $tripwirePath ([ordered]@{ Version=1; Target=$unlockTarget; Until=$until })
-        Show-TripwireLock $until
+        throw "HPA size does not match the saved HPA: requested $HiddenMiB MiB, saved $($policy.HiddenMiB) MiB."
     }
     try {
+        if ($Operation -eq 'TripwireErase') {
+            if ($BaitTarget -cne $unlockTarget -or (!$eraseReceipt -and
+                (!$initial.Disk.IsOffline -or $initial.Ata.Current -ne $initial.Ata.Native))) {
+                throw 'Tripwire erasure refused because the original exposed vault session could not be verified.'
+            }
+            $expected = $initial.Ata.Native - $hiddenBytes
+            if ($initial.Ata.Current -notin @($initial.Ata.Native,$expected)) {
+                throw 'Tripwire erasure refused: unexpected ATA capacity.'
+            }
+            if (!$eraseReceipt) {
+                $eraseReceipt = [pscustomobject]@{ Version=1; Target=$unlockTarget; SizeMiB=$HiddenMiB; Stage='Erasing' }
+                Write-AtomicJson $erasePath $eraseReceipt
+            }
+            Save-WorkflowStage $Number $Serial $Operation 'Erasing complete reserved region; disk must remain offline' $HiddenMiB
+            $changed = $true
+            Set-Disk -Number $Number -IsOffline $true -ErrorAction Stop
+            $fresh = Get-GuardedDisk $Number $Serial $identity
+            if (!$fresh.Disk.IsOffline -or $fresh.Ata.Native -ne $initial.Ata.Native -or
+                $fresh.Ata.Current -ne $initial.Ata.Current) { throw 'Disk state changed before tripwire erasure.' }
+            if ($fresh.Ata.Current -ne $fresh.Ata.Native) {
+                Invoke-NthBackend -Arguments @('--restore-native','--disk',"$Number",'--serial',$Serial) `
+                    -InputText "RESTORE NATIVE PHYSICALDRIVE$Number" | Write-Host
+            }
+            $fresh = Get-GuardedDisk $Number $Serial $identity
+            if (!$fresh.Disk.IsOffline -or $fresh.Ata.Native -ne $initial.Ata.Native -or
+                $fresh.Ata.Current -ne $initial.Ata.Native) { throw 'Native capacity did not verify before tripwire erasure.' }
+            if ($eraseReceipt.Stage -eq 'Erased') {
+                # Completed erasure is only read-verified on retry. Changed bytes are refused.
+                Invoke-NthBackend -Arguments @('--verify-zero-hpa','--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) | Write-Host
+            } else {
+                Invoke-NthBackend -Store -Arguments @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'erase-tripwire') | Write-Host
+                $eraseReceipt.Stage = 'Erased'
+                Write-AtomicJson $erasePath $eraseReceipt
+            }
+            $wiped = $true
+            Write-Host 'NTH_TRIPWIRE_ERASED'
+            $fresh = Get-GuardedDisk $Number $Serial $identity
+            if (!$fresh.Disk.IsOffline -or $fresh.Ata.Native -ne $initial.Ata.Native -or
+                $fresh.Ata.Current -ne $initial.Ata.Native) { throw 'Disk state changed before concealing the erased region.' }
+            $command = if ($policy -and $policy.Mode -eq 'Hidden') { '--conceal-session' } else { '--create-hpa' }
+            Invoke-NthBackend -Arguments @($command,'--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) `
+                -InputText "CREATE HPA PHYSICALDRIVE$Number" | Write-Host
+            Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden'
+            $policy = Read-HpaPolicy $Serial $identity $initial.Ata.Native
+            Open-VerifiedNormalVolume ([ref]$Number) $Serial $identity $expected $initial.Ata.Native $Operation $HiddenMiB $Wait
+            foreach ($receiptPath in @($tripwirePath,$unlockPath)) {
+                if (Test-Path -LiteralPath $receiptPath) { Remove-Item -LiteralPath $receiptPath }
+            }
+            Save-WorkflowStage $Number $Serial $Operation 'Complete: vault contents erased and verified; HPA reservation retained and concealed' $HiddenMiB
+            Remove-Item -LiteralPath $erasePath
+            return
+        }
         if ($Operation -in @('Close','Online')) {
             $existing = $initial.Ata.Native - $initial.Ata.Current
             if ($Operation -eq 'Online' -and $policy -and $policy.Mode -eq 'Hidden' -and $existing -eq 0) {
-                throw 'The persistent HPA storage is temporarily exposed. Use Close & conceal HPA before bringing NTFS online.'
+                throw 'The persistent HPA storage is temporarily exposed. Use Close & hide vault before bringing NTFS online.'
             }
             if ($existing -ne 0 -and $existing -ne $hiddenBytes) {
-                throw 'HPA size does not match the active HPA. Enter its original size.'
+                throw "HPA size does not match the active HPA: requested $HiddenMiB MiB, active $(($initial.Ata.Native-$initial.Ata.Current)/1MB) MiB."
             }
             Save-WorkflowStage $Number $Serial $Operation 'Taking disk offline for capacity verification' $HiddenMiB
             $null = Get-GuardedDisk $Number $Serial $identity
@@ -550,7 +699,15 @@ function Invoke-VaultWorkflowCore {
                     # Close must also be able to verify and safely conceal a
                     # pre-v0.7 legacy vault. The backend emits an explicit
                     # unencrypted warning and permits no mutation in this mode.
-                    Confirm-VaultAccess @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify-for-close') $unlockPath $unlockPolicy
+                    try {
+                        Confirm-VaultAccess @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify-for-close') $unlockPath $unlockPolicy
+                    } catch {
+                        # Older versions could leave an erased reservation exposed after
+                        # Open failed. Re-hide it only after a read-only full zero check.
+                        if (!$persistentKnown -or !$policy.Exposed -or !$_.Exception.Data['VaultHeaderMissing']) { throw }
+                        Invoke-NthBackend -Arguments @('--verify-zero-hpa','--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) | Write-Host
+                        Write-Host 'Erased reservation verified; restoring concealment.'
+                    }
                     $check = Get-GuardedDisk $Number $Serial $identity
                     if ($check.Ata.Current -ne $initial.Ata.Native) { throw 'ATA capacity changed before concealment.' }
                     $command = if ($persistentKnown) { '--conceal-session' } else { '--create-hpa' }
@@ -559,7 +716,7 @@ function Invoke-VaultWorkflowCore {
                     if (!$persistentKnown) {
                         Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden'
                         $policy = Read-HpaPolicy $Serial $identity $initial.Ata.Native
-                        Write-Host 'Persistent HPA command accepted. Power-cycle survival still requires hardware confirmation.'
+                    Write-Host 'Hidden boundary saved. Power-loss concealment still requires a hardware check.'
                     }
                 } else { Write-Host 'The saved persistent boundary is already active; verifying Windows capacity without another non-volatile command.' }
                 Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden'
@@ -574,13 +731,13 @@ function Invoke-VaultWorkflowCore {
         if ($Operation -in @('Open','Destroy')) {
             $existing = $initial.Ata.Native - $initial.Ata.Current
             if ($existing -ne 0 -and $existing -ne $hiddenBytes) {
-                throw 'HPA size does not match the active HPA. Enter its original size.'
+                throw "HPA size does not match the active HPA: requested $HiddenMiB MiB, active $(($initial.Ata.Native-$initial.Ata.Current)/1MB) MiB."
             }
             Save-WorkflowStage $Number $Serial $Operation 'Taking disk offline' $HiddenMiB
             $beforeOffline = Get-GuardedDisk $Number $Serial $identity
-            if ($Operation -eq 'Open' -and ($beforeOffline.Ata.Native -ne $initial.Ata.Native -or
-                $beforeOffline.Ata.Current -ne $initial.Ata.Current)) {
-                throw 'ATA capacity changed after HPA size detection. Open refused.'
+            if ($beforeOffline.Ata.Native -ne $initial.Ata.Native -or
+                $beforeOffline.Ata.Current -ne $initial.Ata.Current) {
+                throw 'ATA capacity changed after HPA size detection. Operation refused.'
             }
             Set-Disk -Number $Number -IsOffline $true -ErrorAction Stop
             $changed = $true
@@ -588,17 +745,22 @@ function Invoke-VaultWorkflowCore {
                 throw 'Pending native-capacity reclamation has an unexpected HPA boundary. Disk offline; review before proceeding.'
             }
             $beforeExposure = Get-GuardedDisk $Number $Serial $identity
-            if ($Operation -eq 'Open' -and !$beforeExposure.Disk.IsOffline) {
-                throw 'Disk did not stay offline. Open refused before restoring native capacity.'
+            if (!$beforeExposure.Disk.IsOffline) {
+                throw 'Disk did not stay offline. Operation refused before restoring native capacity.'
             }
-            if ($Operation -eq 'Open' -and ($beforeExposure.Ata.Native -ne $initial.Ata.Native -or
-                $beforeExposure.Ata.Current -ne $initial.Ata.Current)) {
+            if ($beforeExposure.Ata.Native -ne $initial.Ata.Native -or
+                $beforeExposure.Ata.Current -ne $initial.Ata.Current) {
                 throw 'ATA capacity changed after HPA size detection. Disk left offline.'
+            }
+            if ($Operation -eq 'Open') {
+                Write-OpenHint $Serial $identity $initial.Ata.Native $HiddenMiB
             }
             Invoke-NthBackend -Arguments @('--restore-native','--disk',"$Number",'--serial',$Serial) `
                 -InputText "RESTORE NATIVE PHYSICALDRIVE$Number" | Write-Host
             $check = Get-GuardedDisk $Number $Serial $identity
-            if ($check.Ata.Current -ne $check.Ata.Native) { throw 'Native capacity was not restored.' }
+            if ($check.Ata.Current -ne $check.Ata.Native -or $check.Ata.Native -ne $initial.Ata.Native) {
+                throw 'Native capacity was not restored or ATA capacity changed.'
+            }
             if ($Operation -eq 'Open') {
                 if ($policy -and $policy.Mode -eq 'Hidden') {
                     Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden' $true
@@ -608,6 +770,15 @@ function Invoke-VaultWorkflowCore {
                 try {
                     Confirm-VaultAccess @('--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial,'verify') $unlockPath $unlockPolicy
                 } catch {
+                    $openFailure = $_
+                    if ($_.Exception.Data['TripwirePending']) {
+                        # A clean installation learns the pending state from the disk,
+                        # never from a normal filesystem snapshot or a local timer.
+                        Write-AtomicJson $erasePath ([ordered]@{ Version=1; Target=$unlockTarget; SizeMiB=$HiddenMiB; Stage='Erasing' })
+                        Write-Host 'NTH_TRIPWIRE_ERASE_PENDING'
+                        Write-Host "NTH_VAULT_SIZE_MIB $HiddenMiB"
+                        Write-Host "NTH_SESSION_TARGET $unlockTarget"
+                    }
                     if ($unlockPolicy -and $existing -eq $hiddenBytes -and $policy -and $policy.Mode -eq 'Hidden' -and
                         ($_.Exception.Data['PasswordRejected'] -or $_.Exception.Data['UnlockLocked'])) {
                         try {
@@ -623,7 +794,31 @@ function Invoke-VaultWorkflowCore {
                             Write-Host "Could not verify re-concealment after the failed unlock. The disk remains offline. $($_.Exception.Message)"
                         }
                     }
-                    throw
+                    if ($openFailure.Exception.Data['VaultHeaderMissing'] -and $policy -and $policy.Mode -eq 'Hidden' -and
+                        ($existing -eq $hiddenBytes -or $policy.Exposed)) {
+                        try {
+                            $fresh = Get-GuardedDisk $Number $Serial $identity
+                            if (!$fresh.Disk.IsOffline -or $fresh.Ata.Native -ne $initial.Ata.Native -or
+                                $fresh.Ata.Current -ne $fresh.Ata.Native) { throw 'Disk state changed before re-concealment.' }
+                            Invoke-NthBackend -Arguments @('--conceal-session','--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) `
+                                -InputText "CREATE HPA PHYSICALDRIVE$Number" | Write-Host
+                            $fresh = Get-GuardedDisk $Number $Serial $identity
+                            if ($fresh.Ata.Current -ne $initial.Ata.Native - $hiddenBytes) { throw 'The saved HPA boundary could not be verified.' }
+                            Write-HpaPolicy $Serial $identity $initial.Ata.Native $HiddenMiB 'Hidden'
+                            if (!$wasOffline) {
+                                Open-VerifiedNormalVolume ([ref]$Number) $Serial $identity ($initial.Ata.Native-$hiddenBytes) $initial.Ata.Native 'Open' $HiddenMiB $false
+                            }
+                            $changed = $false
+                            Write-Host 'NTH_OPEN_RESTORED'
+                            if (!$wasOffline) { Write-Host 'NTH_OPEN_RESTORED_ONLINE' }
+                            Write-Host 'No vault was opened. The saved HPA boundary has been restored.'
+                        } catch {
+                            Write-Host 'NTH_OPEN_RECOVERY_REQUIRED'
+                            Write-Host "NTH_VAULT_SIZE_MIB $HiddenMiB"
+                            Write-Host "Recovery incomplete. Retry Close & hide vault. $($_.Exception.Message)"
+                        }
+                    }
+                    throw $openFailure
                 }
                 $verified = Get-GuardedDisk $Number $Serial $identity
                 if (!$verified.Disk.IsOffline -or $verified.Ata.Native -ne $initial.Ata.Native -or $verified.Ata.Current -ne $initial.Ata.Native) {
@@ -635,7 +830,7 @@ function Invoke-VaultWorkflowCore {
                 return
             }
             if ($pendingReclaim) {
-                Write-Host 'Resuming pending reclamation. No second erase or persistent capacity change will be performed.'
+            Write-Host 'Resuming reclamation. The vault will not be erased again.'
             } else {
                 Save-WorkflowStage $Number $Serial $Operation 'Zeroing and verifying HPA storage' $HiddenMiB
                 Invoke-NthBackend -Arguments @('--destroy-hpa','--disk',"$Number",'--size-mib',"$HiddenMiB",'--serial',$Serial) `
@@ -681,12 +876,13 @@ function Invoke-VaultWorkflowCore {
             Write-HpaPolicy $Serial $identity $initial.Ata.Native 0 'Native'
             if (Test-Path -LiteralPath $unlockPath) { Remove-Item -LiteralPath $unlockPath }
             if (Test-Path -LiteralPath $tripwirePath) { Remove-Item -LiteralPath $tripwirePath }
-            Save-WorkflowStage $Number $Serial $Operation 'Complete: HPA storage erased, native capacity available, NTFS extended if present' $HiddenMiB
+            if (Test-Path -LiteralPath $erasePath) { Remove-Item -LiteralPath $erasePath }
+            Save-WorkflowStage $Number $Serial $Operation 'Complete: vault erased and full drive capacity restored' $HiddenMiB
             return
         }
 
         if ($initial.Ata.Current -ne $initial.Ata.Native -or ($policy -and $policy.Mode -eq 'Hidden')) {
-            throw 'An HPA already exists or has a saved persistent boundary. Open it; destroy it before creating a replacement.'
+            throw 'This drive already has reserved HPA storage. Open it, or erase and reclaim it before creating a new vault.'
         }
         if ($Operation -eq 'Plan' -and $initial.Disk.IsOffline) {
             throw 'Shrinkability assessment requires NTFS online. Native capacity is exposed; bring the disk online to plan.'
@@ -750,14 +946,17 @@ function Invoke-VaultWorkflowCore {
             # Never blindly bring an incompletely written or exposed drive online.
             try { $null = Get-GuardedDisk $Number $Serial $identity; Set-Disk -Number $Number -IsOffline $true -ErrorAction Stop } catch {}
             if ($capacityMismatch -and $policy -and
-                (($Operation -eq 'Close' -and $policy.Mode -eq 'Hidden') -or
+                (($Operation -in @('Close','TripwireErase') -and $policy.Mode -eq 'Hidden') -or
                  ($Operation -eq 'Destroy' -and $policy.Mode -eq 'Native'))) {
                 Save-WorkflowStage $Number $Serial $Operation 'Reconnect required; persistent command accepted, Windows capacity not verified' $HiddenMiB
                 Write-Host 'NTH_RECONNECT_REQUIRED'
                 Write-Host 'The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate HPA storage or extend NTFS manually.'
             }
-            if ($wiped) { Write-Host 'HPA storage erasure succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Destroy & reclaim.' }
-            else { Write-Host 'Workflow stopped. Disk left offline where identity could be verified. A completed shrink is not automatically rolled back.' }
+            if ($Operation -eq 'TripwireErase') {
+                Write-Host 'Tripwire erasure/concealment is incomplete. The pending receipt is retained. Retry Close & hide vault; after restarting, use Erase & reclaim or retry the Close workflow with the original size. Do not recreate storage.'
+            }
+            elseif ($wiped) { Write-Host 'HPA storage erasure succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Erase & reclaim.' }
+            else { Write-Host 'Operation stopped. Drive left offline where its identity could be verified. Any completed shrinking has not been undone.' }
         }
         throw
     }
@@ -768,10 +967,16 @@ function Invoke-VaultWorkflow {
           [bool]$Approved, [bool]$Wait = $false, [string]$ResumeKey = '',
           [ValidateRange(0,999)][int]$MaxAttempts = 0, [ValidateRange(0,10080)][int]$CooldownMinutes = 0,
           [ValidateRange(0,10080)][int]$WindowMinutes = 0,
-          [ValidateRange(0,10080)][int]$BaitMinutes = 0, [string]$BaitTarget = '')
-    if (($BaitMinutes -gt 0 -or $BaitTarget) -and
-        ($Operation -ne 'Close' -or $BaitMinutes -lt 1 -or $BaitTarget -cnotmatch '^[0-9A-F]{64}$')) {
-        throw 'A tripwire cooldown requires the matching verified close session.'
+          [string]$BaitTarget = '', [string]$EraseTarget = '')
+    if ($Operation -eq 'Create' -and ($script:LegacyNoPassword -or [string]::IsNullOrEmpty($script:VaultPassword))) {
+        throw 'New vault creation requires an encryption password.'
+    }
+    if ($EraseTarget -and ($Operation -ne 'Destroy' -or $EraseTarget -cnotmatch '^[0-9A-F]{64}$')) {
+        throw 'A detected destruction target is valid only for Destroy.'
+    }
+    if (($Operation -eq 'TripwireErase' -and $BaitTarget -cnotmatch '^[0-9A-F]{64}$') -or
+        ($BaitTarget -and $Operation -ne 'TripwireErase')) {
+        throw 'Tripwire erasure requires the matching verified session target.'
     }
     if (($MaxAttempts -gt 0) -ne ($CooldownMinutes -gt 0) -or
         ($WindowMinutes -gt 0 -and $MaxAttempts -eq 0) -or
@@ -784,7 +989,7 @@ function Invoke-VaultWorkflow {
     try {
         try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (!$held) { throw 'Another NothingThere disk workflow is running for this drive.' }
-        Invoke-VaultWorkflowCore $Operation $Number $HiddenMiB $Serial $Approved $Wait $ResumeKey $MaxAttempts $CooldownMinutes $WindowMinutes $BaitMinutes $BaitTarget
+        Invoke-VaultWorkflowCore $Operation $Number $HiddenMiB $Serial $Approved $Wait $ResumeKey $MaxAttempts $CooldownMinutes $WindowMinutes $BaitTarget $EraseTarget
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -792,7 +997,7 @@ function Invoke-VaultWorkflow {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget $MaxUnlockAttempts $LockoutMinutes $AttemptWindowMinutes $TripwireMinutes $TripwireTarget }
+    try { Invoke-VaultWorkflow $Action $DiskNumber $SizeMiB $AtaSerial ([bool]$Confirmed) ([bool]$WaitForReconnect) $ResumeTarget $MaxUnlockAttempts $LockoutMinutes $AttemptWindowMinutes $TripwireTarget $DestroyTarget }
     catch {
         [Console]::Error.WriteLine("[$Action] $($_.Exception.Message)")
         exit 1
