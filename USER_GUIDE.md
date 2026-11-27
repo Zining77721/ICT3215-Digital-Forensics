@@ -11,6 +11,7 @@ The spare drive has two parts: an ordinary volume you can open in File Explorer,
 | Set up a new drive and test one file | [Choose the hardware](#1-choose-the-drive-and-reader), then follow sections 2–8 |
 | Retrieve a file already in a vault | [Start the app](#2-get-the-app-and-start-it), identify the disk in section 3, then [open the existing vault](#8-reopen-and-recover-your-test-file) |
 | Make the normal drive available in Explorer again | [Close and hide the vault](#7-close-the-vault-and-use-the-normal-volume) |
+| Understand what happens when a tripwire file is selected, opened or exported | [Tripwire files](#tripwire-files) |
 | Share a password-protected backup | [Export choices](#9-export-choices) |
 | Resolve a refusal or a capacity mismatch | [Troubleshooting](#10-troubleshooting) |
 
@@ -18,7 +19,7 @@ The spare drive has two parts: an ordinary volume you can open in File Explorer,
 
 ## 1. Choose the drive and reader
 
-1. Choose a non-system **SATA** SSD or HDD that supports HPA, reports **512-byte logical sectors**, and has native capacity **at most 128 GiB**. An NVMe SSD uses a different command interface. An M.2 connector alone does not identify which interface a drive uses.
+1. Choose a spare **SATA** SSD or HDD that supports HPA and uses **512-byte logical sectors**. A **60 GB** drive worked in our tests. This version supports physical drives up to **128 GiB** (about **137.4 GB**), so a drive sold as **128 GB** is also within the size limit. The limit applies to the whole drive: a **64 GB partition on a 256 GB drive** still exceeds it. Use a drive separate from the one running Windows. For an M.2 drive, check that its interface is SATA; an NVMe drive uses a different interface.
 2. For the normal Explorer volume demonstrated here, use an **MBR disk with one healthy, unencrypted, non-active primary NTFS data partition**. The automatic resizing workflow rejects boot/system, GPT, dynamic and multiple-partition layouts. A RAW disk is supported for vault storage, but its ordinary region stays unformatted and will not appear as a usable NTFS volume.
 3. Choose a USB-to-SATA bridge that passes ATA commands. In the linked ShredOS discussion, find the table of recommended bridges, check the **HPA** column, and match the exact model and, when available, the controller and USB vendor/product IDs. Examples in that table include an SSK 2.5-inch JMS580 enclosure (`152d:0580`) and the UNITEK S1232A (`152d:b581`). Windows Device Manager can show these IDs under the USB device’s **Properties → Details → Hardware Ids**. [ShredOS USB adapter compatibility table](https://github.com/PartialVolume/shredos.x86_64/discussions/128)
 4. Treat the table as a shortlist from Linux testing. An SSK bridge worked in the project trials, although Windows sometimes needed a physical reconnect to see the new capacity. A separate UNITEK **S233A** produced identification failures in recorded runs. The **S1232A** in the table is a different model. Verify your own reader, drive and Windows combination in section 3. Ordinary file copying tests neither the HPA query nor the capacity change. The ShredOS secure-erase commands are unnecessary for this guide.
@@ -80,6 +81,20 @@ The physical workflow stores the filesystem directly in the reservation. You do 
 | Rename or move | Double-click a name or click **Rename**. Enter saves and Escape cancels. Drag an existing vault item to a folder, or to empty space for the root. |
 | Delete | Select a file or an empty folder and click **Delete**. Successful changes take effect in the vault immediately. Deletion releases storage for reuse. |
 | Work with other formats | The built-in editor supports UTF-8 text up to 1 MiB. Some other encodings open read-only. For larger files or binary files you created, use **Export copy** and the appropriate external application. |
+
+### Tripwire files
+
+In **HPA Storage**, the **Create tripwire file** button beside **Import file** is available for an open, encrypted physical vault. The creation dialog defaults to **No**. Accepting it adds an armed text entry to the current destination folder. The app generates the file itself and initially names it `Tripwire.txt`, using a numbered name if needed. Creating it leaves the other files in place. The destructive action happens later, when NothingThere tries to read the armed entry for viewing or export.
+
+| Action in NothingThere | What happens in v0.9.2 |
+| --- | --- |
+| Open the vault, list its files, single-click the entry, or choose **Verify files** | The vault remains intact. You can inspect the list without opening the file contents. |
+| Rename or move the armed entry | It stays armed under its new name or location. A filename alone cannot establish whether a file is safe to preview. |
+| Choose **View / edit text** or **Export copy** on the armed entry | NothingThere withholds the file contents and starts erasing **every file and folder in this vault**. There is no second confirmation. |
+| Choose **Export copy** on an ordinary file | The selected ordinary file is exported individually. |
+| Choose **Export private 7z** for a vault containing an armed entry | The export reads the whole vault. When it encounters the armed entry, it triggers the same erasure even if another file was selected. The backup does not complete. |
+
+After successful erasure, the app verifies the overwrite and conceals the reserved space again. The ordinary Windows partition stays at its prepared size. Previously exported copies on other disks remain available. An older tripwire created with a lockout timer also triggers erasure in this version. These behaviors apply to reads through NothingThere; an independent tool reading raw disk sectors does not activate the tripwire.
 
 ## 7. Close the vault and use the normal volume
 
