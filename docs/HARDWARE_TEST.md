@@ -1,10 +1,12 @@
-# NothingThere v0.7.3 hardware acceptance checklist
+# NothingThere v0.9.2 hardware acceptance checklist
 
 Use this checklist to validate the complete workflow on a disposable SATA drive
-and compatible USB-to-SATA adapter. Run `NothingThereApp-v0.7.3.exe` as Administrator
+and compatible USB-to-SATA adapter. Run `NothingThereApp-v0.9.2.exe` as Administrator
 with its runtime files and HPA receipts together. Record actual results and device
 identities for each run. Software and mocked tests do not establish physical
 ATA, NTFS resizing, power-loss or USB-adapter behaviour.
+
+These are acceptance criteria. Record the observation, build, adapter and drive for each run. Use an encrypted vault containing only ordinary test files for preview and export tests. Reading an armed entry through the GUI can erase the entire vault, including during whole-vault export. See the [Windows user guide](../USER_GUIDE.md#tripwire-files).
 
 ## Baseline
 
@@ -31,7 +33,8 @@ ATA, NTFS resizing, power-loss or USB-adapter behaviour.
 3. Run **Create vault** and confirm the change. Require verified shrinking
    where necessary, a 1 MiB partition-to-HPA gap, the exact requested reserved
    length, and an offline normal volume before filesystem initialisation.
-4. Confirm an existing filesystem is protected against accidental reinitialisation.
+4. Confirm that a blank or mismatched creation password is refused before disk preparation. Use a valid 12–128 character printable ASCII password. Record the optional threshold, failure window and cooldown used, or leave the threshold blank for unlimited attempts.
+5. Confirm an existing filesystem is protected against accidental reinitialisation.
    Verify normal-file hashes after the next successful Close/online transition.
 
 ## Folder interface and file operations
@@ -117,8 +120,7 @@ before rebuilding any fixture that cannot upgrade in place.
 
 ## Capacity refresh and USB reconnect
 
-1. Run **Test ATA** and record its read-only USB mapping result. It must identify
-   the selected storage adapter and one safe port without resetting a device.
+1. Run **Test ATA** and record its read-only USB mapping result. Record whether it identifies one safe port without resetting a device. An unavailable or ambiguous mapping precludes automatic cycling; evaluate manual reconnection separately.
 2. After an accepted persistent command, reproduce a stale capacity response.
    Require at most one automatic cycle of the selected adapter's port. Other USB
    devices must remain connected; composite/multi-LUN or ambiguous mappings are refused.
@@ -144,11 +146,9 @@ before rebuilding any fixture that cannot upgrade in place.
 
 Open vault on the disposable disk, then power-cycle it while idle without
 closing the app. Attempt a file action after the saved hidden boundary returns.
-Require source refusal, a cleared list and explicit reopen state. The ATA serial
-and reserved size must stay pinned, while the disk number can be corrected.
+A recoverable pre-I/O refusal can trigger one guarded automatic reopen and retry. Verify the same identity and reservation before accepting success. If recovery fails or the disk number changes, expect the GUI to require manual reopening.
 
-Use **Open vault** to verify the existing tree before retrying. File mutations
-must not be replayed automatically. Repeat the source-refusal check for private 7z export.
+After an uncertain write, use **Open vault** and inspect the stored result. A mutation that may have committed must not be replayed automatically. Repeat the source-refusal check for private 7z export.
 A verified reopen or Close must clear the stale-session state.
 
 ## Private 7z export
@@ -157,7 +157,7 @@ Import a tree containing nested and empty folders, empty/text/binary files, spac
 and supported non-ASCII filenames. Replace a file and delete another, then select
 **Export private 7z** with no row selected.
 
-Require **PRIVATE 7Z EXPORT PASS**, the complete current hierarchy, correct filenames,
+Check the GUI archive-export confirmation and the detailed **PRIVATE 7Z EXPORT PASS** in the diagnostic log. Verify the complete current hierarchy, correct filenames,
 empty entries and source-matching hashes. Verify timestamps within ZIP's supported
 range and compression of repetitive text. NTFS must remain offline and the editing
 session open. Reopen storage and repeat the export/hash comparison.

@@ -1,4 +1,4 @@
-# NothingThere v0.7.3 architecture
+# NothingThere v0.9.2 architecture
 
 ## Components
 
@@ -50,15 +50,14 @@ Storage and BitLocker providers supply shrinkability and encryption information.
 The workflow computes an aligned target with a 1 MiB safety gap and calls
 `Resize-Partition` to resize the partition and filesystem together. It verifies
 the result, takes the disk offline and rechecks the boundary before initialising
-NTHFS1. The backend protects an existing filesystem against reinitialisation.
+the encrypted NTHFS3 filesystem. The backend protects an existing filesystem against reinitialisation.
 RAW disks supply an unformatted normal area and a bounded reserved region.
 
 ## NTHFS3 encryption
 
-Physical vault creation requires a password and writes format version 3. Windows
+Physical vault creation validates a 12–128 character printable ASCII password before preparation and writes format version 3. Windows
 CNG derives a 256-bit key with PBKDF2-HMAC-SHA256, a random 128-bit salt and
-600,000 iterations. The superblock stores only the salt, iteration count and an
-AES-GCM password-verification tag; it never stores the password or derived key.
+600,000 iterations. Its cryptographic header stores the salt, iteration count, password verifier nonce and tag, and metadata HMAC. The password and derived key are absent from the on-disk format.
 
 Each file is encrypted independently with AES-256-GCM and a random 96-bit nonce.
 Its logical size and CRC are authenticated as associated data, and its nonce and
@@ -86,7 +85,7 @@ NTHFS1 v2 and encrypted NTHFS3 use 512-byte sectors:
 
 A superblock contains the format identifier, sector count, generation and a
 snapshot root. The root records snapshot length, CRC and its first metadata
-sector. Snapshots up to 436 bytes fit inside each superblock. Larger snapshots
+sector. NTHFS1 v2 fits 436 snapshot bytes inline. NTHFS3 fits 348 because its cryptographic header occupies 88 bytes. Larger snapshots
 use linked metadata blocks containing an 8-byte next-sector pointer and 504
 payload bytes per sector.
 
@@ -128,8 +127,7 @@ interruption behaviour requires hardware acceptance.
 
 ### Format compatibility
 
-The reader supports NTHFS1 versions 1 and 2 for file-backed compatibility and
-NTHFS3 for password-protected physical use. Read-only opening preserves the
+Existing unencrypted NTHFS1 v1/v2 physical vaults accept explicit legacy access with a blank password. New physical vaults use NTHFS3. Opening a legacy vault preserves its plaintext status. Read-only opening preserves the
 source. A successful edit of a v1 store checks its live data and publishes v2
 metadata before its allocation can be reused. Upgraded stores require a
 format-v2-capable backend.
@@ -193,6 +191,12 @@ and pending `ReclaimMiB`. Missing or mismatching evidence cannot establish a
 saved boundary or authorise resumed reclamation. Other tools changing HPA state
 can invalidate these assumptions.
 
+### Unlock attempts and recovery
+
+An optional local policy tracks failed passwords across restarts of this installation. New policies specify a threshold, counting window and lock duration. A successful unlock resets the count. A blank threshold leaves retries unlimited. Raw acquisition and offline password guesses fall outside this policy.
+
+Open saves an identity-bound size hint before exposing capacity. A failed unlock can therefore be retried against the same reservation. The hint alone cannot authorize erasure. If restoration fails, the GUI keeps the recovery session available for Close.
+
 ## Capacity refresh and reconnect
 
 Before an online transition, capacity checks compare ATA visible bytes, driver
@@ -215,7 +219,7 @@ With `-WaitForReconnect`, the workflow sends a live reconnect message, waits up
 to 60 seconds and resumes when physical power reconnection produces a verified
 device. The GUI keeps the instruction visible while waiting. Timeout reports a
 paused result. CLI callers choose the switch explicitly; the GUI supplies it for
-Close and Destroy.
+Close, Destroy and the tripwire erasure workflow.
 
 ## Destruction and resumable reclamation
 
@@ -247,7 +251,7 @@ paths nor contents are available before the outer password is supplied. No plain
 file staging directory is created. The helper requires the complete source stream,
 successful backend exit and successful outer writer before atomic publication.
 Failure removes owned staging data and preserves an existing output. The source
-remains open for the snapshot and unchanged by export.
+remains open for an ordinary snapshot. An armed entry is an exception: the backend suppresses its payload and signals pending erasure. A GUI export can consequently erase the entire vault. Older timed entries have the same destructive behavior. Listing and verification do not trigger it.
 
 ## Verification and operational limits
 
@@ -264,6 +268,6 @@ and device interruption require the [hardware acceptance checklist](HARDWARE_TES
 A workflow failure leaves the disk offline where identity can still be verified.
 Completed partition shrinking is not automatically rolled back. File-transaction
 recovery does not provide automatic HPA reconcealment after an application crash.
-HPA file contents and private 7z exports are encrypted. Individual exported copies
+NTHFS3 file contents and private 7z exports are encrypted. Legacy NTHFS1 payloads remain plaintext. Individual exported copies
 remain plaintext, and source files, application memory or host artefacts can still
 leave traces outside the HPA.
