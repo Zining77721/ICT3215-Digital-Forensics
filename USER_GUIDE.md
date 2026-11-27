@@ -2,7 +2,7 @@
 
 **Version 0.9.2** · For a disposable SATA SSD or HDD and a compatible USB-to-SATA reader. The project was evaluated on Windows 11 with a BR60G SATA SSD and an SSK USB bridge.
 
-**Your first task is to store one text file on a spare drive and get it back.** You can do the walkthrough with the Windows app and File Explorer. The PowerShell checks are optional.
+**You can text file on a spare drive and get it back.** You can do the walkthrough with the Windows app and File Explorer. The PowerShell checks are optional.
 
 The spare drive has two parts: an ordinary volume you can open in File Explorer, and space that NothingThere reserves for your encrypted files. The app calls this space the **Host Protected Area (HPA)**. When the vault is open, you work with its files inside NothingThere and the ordinary volume goes offline. After **Close & hide vault** succeeds, the ordinary volume is available in Explorer again. Keep the app and your original test file on your PC so you can still reach them while the vault is open.
 
