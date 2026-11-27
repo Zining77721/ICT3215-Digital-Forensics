@@ -5,6 +5,8 @@ hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
 interface backed by a custom filesystem, and controls exposure, persistent
 concealment and verified destruction of the reserved storage.
 
+**New here? [Start with the Windows user guide](USER_GUIDE.md).** It walks you through choosing a reader, identifying your spare drive and recovering your first test file.
+
 ## Build and launch
 
 Run from the project directory in PowerShell:
