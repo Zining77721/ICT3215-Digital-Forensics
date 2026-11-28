@@ -8,8 +8,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $runtime = Join-Path ([IO.Path]::GetFullPath($FixtureDirectory)) 'tripwire-export-runtime'
-New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-Copy-Item -LiteralPath $TestBackendExe -Destination (Join-Path $runtime 'nothingthere-store.exe')
+$backendDirectory = Join-Path $runtime 'bin'
+New-Item -ItemType Directory -Path $backendDirectory -Force | Out-Null
+Copy-Item -LiteralPath $TestBackendExe -Destination (Join-Path $backendDirectory 'nothingthere-store.exe')
 Copy-Item -LiteralPath (Join-Path $RuntimeDirectory 'export_zip.ps1') -Destination $runtime
 $libraryDirectory = Join-Path $runtime 'third_party\SharpZipLib'
 New-Item -ItemType Directory -Path $libraryDirectory -Force | Out-Null

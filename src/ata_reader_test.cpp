@@ -827,7 +827,7 @@ int TestDisk(unsigned int diskNumber) {
 }
 
 void PrintUsage(const char* executable) {
-    std::cout << "NothingThere v0.9.2 - HPA storage manager\n\n"
+    std::cout << "NothingThere - ATA disk utility\n\n"
               << "Usage:\n"
               << "  " << executable << " --list\n"
               << "  " << executable << " --disk NUMBER\n\n"

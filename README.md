@@ -1,4 +1,4 @@
-# NothingThere v0.9.2
+# NothingThere
 
 NothingThere is a Windows application for managing files in a compatible SATA
 hard disk's Host Protected Area (HPA). It prepares the disk, provides a folder
@@ -14,15 +14,15 @@ Run from the project directory in PowerShell:
 ```powershell
 .\build.ps1 -IncludeTests
 .\tests\run_tests.ps1
-.\NothingThereApp-v0.9.2.exe
+.\NothingThere.exe
 ```
 
 Building requires Visual Studio C++ tools and the Windows SDK. Run the app as
-Administrator. Keep these runtime files together in the project root:
+Administrator. Preserve this folder layout when copying the prebuilt app.
 
-- `NothingThereApp-v0.9.2.exe`: graphical interface.
-- `nothingthere.exe`: disk identification, ATA operations and capacity checks.
-- `nothingthere-store.exe`: filesystem operations.
+- `NothingThere.exe` opens the graphical interface.
+- `bin/nothingthere-ata.exe` identifies disks, performs ATA operations and checks capacity.
+- `bin/nothingthere-store.exe` handles filesystem operations.
 - `disk_workflow.ps1`: preparation, opening, concealment and reclamation workflows.
 - `export_zip.ps1`: verified private 7z export with encrypted headers and contents.
 - `third_party/SharpZipLib/`: MIT-licensed inner AES ZIP writer and licence.
@@ -38,15 +38,19 @@ information are available at [7-zip.org](https://www.7-zip.org/). SharpZipLib is
 distributed under the MIT licence. The corresponding licence files ship beside
 the runtime dependencies.
 
-The build writes application executables to the root and compiled tests to
-`tests/bin/`. `-OutputDirectory` and `-TestOutputDirectory` override those locations.
-The test runner accepts `-BinaryDirectory` and `-TestBinaryDirectory`.
+The build writes the GUI to the output directory and its backends to the
+`bin/` subfolder. The output directory defaults to the project root.
+Compiled tests go to `tests/bin/`. Override these locations with
+`-OutputDirectory` and `-TestOutputDirectory`. When running tests, pass a custom
+application output directory as `-BinaryDirectory` and a custom test output
+directory as `-TestBinaryDirectory`.
 
 ## Project layout
 
 | Location | Contents |
 | --- | --- |
-| Project root | Runtime files, build script, README and generated disk-state records |
+| Project root | GUI executable, runtime scripts, build script, README and generated disk-state records |
+| `bin/` | ATA and filesystem backends |
 | `src/` | C++ sources, headers and Windows resource file |
 | `assets/` | Application icon assets |
 | `docs/` | Architecture reference and hardware acceptance checklist |
@@ -291,7 +295,7 @@ Previously captured dumps, original files and exported copies are not erased.
 1. Use a harmless text file containing a unique marker such as
    `HPA_MEMORY_TEST_7F4C19_SECRET`; do not put the marker in its filename.
 2. Run one build at a time. With the marker visibly displayed in the editor,
-   capture a full dump of the GUI process (`NothingThereApp-*.exe`) using its
+   capture a full dump of the GUI process (`NothingThere.exe`) using its
    current PID. This is the control capture: the marker should be recoverable.
 3. Close only the text editor, leave the main app running, and immediately capture
    a second full dump. Afterwards, conceal the HPA and exit normally. Repeat the
@@ -454,16 +458,16 @@ without placing plaintext files on disk during export.
 
 Direct filesystem commands require a prepared, offline disk with native ATA
 capacity exposed. The GUI coordinates disk preparation and capacity changes
-through `disk_workflow.ps1`.
+through `disk_workflow.ps1`. Run the commands below from the application folder.
 
 ```text
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL list
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL verify
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL mkdir /documents
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL put SOURCE /documents/file.txt
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL get /documents/file.txt OUTPUT
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL rename /documents/file.txt /documents/renamed.txt
-nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL delete /documents/renamed.txt
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL list
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL verify
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL mkdir /documents
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL put SOURCE /documents/file.txt
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL get /documents/file.txt OUTPUT
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL rename /documents/file.txt /documents/renamed.txt
+.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL delete /documents/renamed.txt
 ```
 
 The backend also supports file-backed images for software testing. Run it without
@@ -504,7 +508,7 @@ Listing, selecting, renaming, moving, deleting and verifying files do not trigge
 erasure. The tripwire flag survives renames, moves and content replacement.
 
 **Existing timed tripwires also erase when accessed through this build.** Their
-old duration is ignored. Use the matching v0.9.2 GUI, backends and scripts together.
+old duration is ignored. Use the GUI, backends and scripts from the same checkout.
 Raw readers and modified clients can bypass application triggers; this is not
 a disk-controller rule. A direct backend invocation reports the erasure event
 and refuses access, but only the GUI starts the destructive workflow.

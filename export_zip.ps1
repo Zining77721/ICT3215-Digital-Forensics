@@ -75,7 +75,7 @@ try {
         $arguments = @('--disk',"$DiskNumber",'--size-mib',"$SizeMiB",'--serial',$AtaSerial,'export-stream')
         if ($legacyNoPassword) { $arguments = @('--legacy-no-password') + $arguments }
     }
-    $backend = Join-Path $PSScriptRoot 'nothingthere-store.exe'
+    $backend = Join-Path $PSScriptRoot 'bin\nothingthere-store.exe'
     if (!(Test-Path -LiteralPath $backend -PathType Leaf)) { throw 'The filesystem backend is missing.' }
 
     # The inner ZIP is already AES-256 encrypted. It is wrapped in a 7z AES-256

@@ -1,7 +1,7 @@
-# NothingThere v0.9.2 hardware acceptance checklist
+# NothingThere hardware acceptance checklist
 
 Use this checklist to validate the complete workflow on a disposable SATA drive
-and compatible USB-to-SATA adapter. Run `NothingThereApp-v0.9.2.exe` as Administrator
+and compatible USB-to-SATA adapter. Run `NothingThere.exe` as Administrator
 with its runtime files and HPA receipts together. Record actual results and device
 identities for each run. Software and mocked tests do not establish physical
 ATA, NTFS resizing, power-loss or USB-adapter behaviour.

@@ -1517,7 +1517,7 @@ private:
 };
 
 void Usage(const char* executable) {
-    std::cout << "NothingThere filesystem v0.9.2\n\n"
+    std::cout << "NothingThere filesystem\n\n"
               << "Encrypted direct access: --password-stdin --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Existing unencrypted vault access: --legacy-no-password --disk N --size-mib M --serial SERIAL COMMAND [arguments]\n"
               << "Destructive tripwire command: create-erase-tripwire /STORE/PATH (generated text, random 1-16 KiB)\n"

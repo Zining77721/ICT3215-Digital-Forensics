@@ -4,8 +4,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 & (Join-Path $PSScriptRoot 'test_password_input.ps1')
-& (Join-Path $PSScriptRoot 'test_store.ps1') -StoreExe (Join-Path $BinaryDirectory 'nothingthere-store.exe')
-& (Join-Path $PSScriptRoot 'test_export_zip.ps1') -StoreExe (Join-Path $BinaryDirectory 'nothingthere-store.exe')
+$storeExe = Join-Path $BinaryDirectory 'bin\nothingthere-store.exe'
+& (Join-Path $PSScriptRoot 'test_store.ps1') -StoreExe $storeExe
+& (Join-Path $PSScriptRoot 'test_export_zip.ps1') -StoreExe $storeExe
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $PSScriptRoot 'test_workflow.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell workflow tests failed.' }
 & (Join-Path $TestBinaryDirectory 'test_numeric_edit.exe')

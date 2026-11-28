@@ -33,7 +33,7 @@ if ($PasswordStdin) {
 
 function Invoke-NthBackend {
     param([string[]]$Arguments, [string]$InputText = '', [switch]$Store)
-    $exe = Join-Path $PSScriptRoot $(if ($Store) { 'nothingthere-store.exe' } else { 'nothingthere.exe' })
+    $exe = Join-Path $PSScriptRoot $(if ($Store) { 'bin\nothingthere-store.exe' } else { 'bin\nothingthere-ata.exe' })
     if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Required backend is missing: $exe" }
     $previousPreference = $ErrorActionPreference
     try {

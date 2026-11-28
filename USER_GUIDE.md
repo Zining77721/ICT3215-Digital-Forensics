@@ -1,6 +1,6 @@
 # NothingThere user guide for Windows
 
-**Version 0.9.2** · For a disposable SATA SSD or HDD and a compatible USB-to-SATA reader. The project was evaluated on Windows 11 with a BR60G SATA SSD, Adata Premier Pro SP900 SATA SSD and an SSK USB bridge.
+This guide uses a disposable SATA SSD or HDD and a compatible USB-to-SATA reader. The project was evaluated on Windows 11 with a BR60G SATA SSD, Adata Premier Pro SP900 SATA SSD and an SSK USB bridge.
 
 **You can create a text file on a spare drive and get it back.** You can do the walkthrough with the Windows app and File Explorer. The PowerShell checks are optional.
 
@@ -15,7 +15,7 @@ The spare drive has two parts: an ordinary volume you can open in File Explorer,
 | Share a password-protected backup | [Export choices](#9-export-choices) |
 | Resolve a refusal or a capacity mismatch | [Troubleshooting](#10-troubleshooting) |
 
-**Before changing a disk:** use a dedicated test drive, back up its ordinary files elsewhere, and keep the application, test source and planned export destination on a different disk. Create can shrink a partition. **Erase & reclaim** permanently removes vault contents. **Create tripwire file** is a destructive feature in this release. Leave it unused during this walkthrough. An armed entry can cause permanent loss of the whole vault during preview or export, including a whole-vault backup. Older timed tripwires also have this behavior in v0.9.2.
+**Before changing a disk:** use a dedicated test drive, back up its ordinary files elsewhere, and keep the application, test source and planned export destination on a different disk. Create can shrink a partition. **Erase & reclaim** permanently removes vault contents. Leave **Create tripwire file** unused during this walkthrough. An armed entry, including an older timed tripwire, can cause permanent loss of the whole vault during preview or export, including a whole-vault backup.
 
 ## 1. Choose the drive and reader
 
@@ -26,12 +26,12 @@ The spare drive has two parts: an ordinary volume you can open in File Explorer,
 
 ## 2. Get the app and start it
 
-1. Open the [project repository](https://github.com/Zining77721/ICT3215-Digital-Forensics). Download the version containing **NothingThereApp-v0.9.2.exe** using **Code → Download ZIP**, or use your existing checkout of that version. Extract the whole project into a writable local folder on the host PC. Keep the folder available for later sessions.
-2. Check that the GUI executable sits beside **nothingthere.exe**, **nothingthere-store.exe**, **disk_workflow.ps1**, **export_zip.ps1**, and the **third_party** folder containing **7-Zip** and **SharpZipLib**. Use the matching files from one revision. The supplied binaries let you skip compilation.
-3. Right-click **NothingThereApp-v0.9.2.exe** and select **Run as administrator**. Alternatively, open PowerShell as administrator, change to the extracted project directory, and run:
+1. Open the [project repository](https://github.com/Zining77721/ICT3215-Digital-Forensics). Use **Code → Download ZIP** and extract the whole project to a writable local folder on the host PC, or use your existing checkout. Keep the folder available for later sessions.
+2. Check that **NothingThere.exe** sits beside **disk_workflow.ps1**, **export_zip.ps1**, the **bin** folder containing **nothingthere-ata.exe** and **nothingthere-store.exe**, and the **third_party** folder containing **7-Zip** and **SharpZipLib**. Use files from the same checkout. The supplied binaries let you skip compilation.
+3. Right-click **NothingThere.exe** and select **Run as administrator**. Alternatively, open PowerShell as administrator, change to the extracted project directory, and run:
 
    ```powershell
-   .\NothingThereApp-v0.9.2.exe
+   .\NothingThere.exe
    ```
 
 4. Look for **Detect disks**, **Test ATA**, the **HPA Storage** and **Disk Tools** tabs, and the console. Progress and recovery instructions appear in the console. Detailed diagnostics go to `nothingthere-gui.log` beside the app. Disk preparation uses Windows Storage PowerShell and the BitLocker WMI provider. If your computer blocks the scripts under organizational policy, use an approved Windows lab machine.
@@ -86,7 +86,7 @@ The physical workflow stores the filesystem directly in the reservation. You do 
 
 In **HPA Storage**, the **Create tripwire file** button beside **Import file** is available for an open, encrypted physical vault. The creation dialog defaults to **No**. Accepting it adds an armed text entry to the current destination folder. The app generates the file itself and initially names it `Tripwire.txt`, using a numbered name if needed. Creating it leaves the other files in place. The destructive action happens later, when NothingThere tries to read the armed entry for viewing or export.
 
-| Action in NothingThere | What happens in v0.9.2 |
+| Action in NothingThere | What happens |
 | --- | --- |
 | Open the vault, list its files, single-click the entry, or choose **Verify files** | The vault remains intact. You can inspect the list without opening the file contents. |
 | Rename or move the armed entry | It stays armed under its new name or location. A filename alone cannot establish whether a file is safe to preview. |

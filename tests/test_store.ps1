@@ -1,5 +1,5 @@
 param(
-    [string]$StoreExe = (Join-Path $PSScriptRoot '..\nothingthere-store.exe')
+    [string]$StoreExe = (Join-Path $PSScriptRoot '..\bin\nothingthere-store.exe')
 )
 
 $ErrorActionPreference = 'Stop'

@@ -1,8 +1,9 @@
-param([string]$StoreExe=(Join-Path $PSScriptRoot '..\nothingthere-store.exe'))
+param([string]$StoreExe=(Join-Path $PSScriptRoot '..\bin\nothingthere-store.exe'))
 $ErrorActionPreference='Stop'
-$zipScript=Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($StoreExe))) 'export_zip.ps1'
-$zipLibrary=Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($StoreExe))) 'third_party\SharpZipLib\ICSharpCode.SharpZipLib.dll'
-$sevenZip=Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($StoreExe))) 'third_party\7-Zip\7z.exe'
+$runtimeDirectory=Split-Path -Parent (Split-Path -Parent ([IO.Path]::GetFullPath($StoreExe)))
+$zipScript=Join-Path $runtimeDirectory 'export_zip.ps1'
+$zipLibrary=Join-Path $runtimeDirectory 'third_party\SharpZipLib\ICSharpCode.SharpZipLib.dll'
+$sevenZip=Join-Path $runtimeDirectory 'third_party\7-Zip\7z.exe'
 [void][Reflection.Assembly]::LoadFrom($zipLibrary)
 $temporaryRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $testRoot=[IO.Path]::GetFullPath((Join-Path $temporaryRoot ('nth-zip-'+[guid]::NewGuid())))

@@ -252,7 +252,7 @@ void AddDiskChoice(const DiskChoice& disk, bool select) {
 }
 
 std::vector<DiskChoice> ParseDiskChoices(const std::wstring& output) {
-    // Read the three-line records emitted by nothingthere.exe --list. Only
+    // Read the three-line records emitted by nothingthere-ata.exe --list. Only
     // detection results reach this parser, never file previews or ATA output.
     std::vector<DiskChoice> disks;
     std::array<bool, 64> seen{};
@@ -1393,7 +1393,7 @@ bool ConfirmDestructiveTripwire(HWND window, decltype(&MessageBoxW) notify = Mes
 
 void RunHardware(HWND window, const std::vector<std::wstring>& arguments,
                  const std::wstring& display, std::string_view input = {}) {
-    const auto executable = ToolPath(L"nothingthere.exe");
+    const auto executable = ToolPath(L"bin\\nothingthere-ata.exe");
     RunAsync(window, BuildCommand(executable, arguments), display, input);
 }
 
@@ -1418,7 +1418,7 @@ void RunStoreTask(HWND window, const std::vector<std::wstring>& arguments,
         operation == L"rename" || operation == L"delete" || operation == L"save-text" || operation == L"create-erase-tripwire";
     const bool editorOperation = operation == L"edit-text" || operation == L"save-text";
     const nthmem::String framed = g_legacyNoPassword ? nthmem::String(input) : PasswordFramedInput(input);
-    RunAsync(window, BuildCommand(ToolPath(L"nothingthere-store.exe"), actual),
+    RunAsync(window, BuildCommand(ToolPath(L"bin\\nothingthere-store.exe"), actual),
              display, framed, parseVaultList, changesContents, true,
              (editorOperation || operation == L"create-erase-tripwire") ? arguments.at(1) :
                  ((operation == L"rename" || operation == L"put") && arguments.size() == 3) ? arguments[2] : L"",
@@ -2298,7 +2298,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
     std::wstring disk, serial, size, vaultPath;
     switch (id) {
         case ID_LIST_DISKS:
-            RunAsync(window, BuildCommand(ToolPath(L"nothingthere.exe"), {L"--list"}),
+            RunAsync(window, BuildCommand(ToolPath(L"bin\\nothingthere-ata.exe"), {L"--list"}),
                 L"List physical disks", {}, false, false, false, {}, true);
             break;
         case ID_ATA_TEST:
@@ -2450,7 +2450,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
                 L"5. Close & hide vault hides the vault and restores access to the normal volume. Reconnect drive power if asked.\n"
                 L"6. Open vault reopens the vault. Erase & reclaim permanently erases it and reclaims its space.\n\n"
                 L"Keep the hpa-state files with the app. After a crash, the vault may remain exposed; automatic concealment is not provided. Test power-loss concealment on your drive and adapter.",
-                L"NothingThere v0.9.2", MB_OK | MB_ICONINFORMATION);
+                L"NothingThere", MB_OK | MB_ICONINFORMATION);
             break;
         case ID_SETUP_HELP:
             MessageBoxW(window,
@@ -3090,7 +3090,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE,
 
     HWND window = CreateWindowExW(
         0, windowClass.lpszClassName,
-        L"NothingThere v0.9.2",
+        L"NothingThere",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1235, 985, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;

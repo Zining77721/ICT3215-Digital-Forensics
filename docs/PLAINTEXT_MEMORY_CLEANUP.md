@@ -1,4 +1,4 @@
-# NothingThere v0.9.2 plaintext memory cleanup
+# NothingThere plaintext memory cleanup
 
 This build reduces plaintext remnants after editing an HPA text file. It does
 not guarantee that a memory dump cannot recover the text.

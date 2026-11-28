@@ -1,4 +1,4 @@
-# NothingThere v0.9.2 architecture
+# NothingThere architecture
 
 ## Components
 
@@ -6,8 +6,8 @@
 | --- | --- |
 | `src/nothingthere_gui.cpp` | Win32 interface, disk selection, folder tree, file actions and serial asynchronous task execution |
 | `disk_workflow.ps1` | Disk/layout validation, NTFS sizing, preparation, opening, concealment, reconnect handling and reclamation |
-| `src/ata_reader_test.cpp` | `nothingthere.exe`: ATA identity/capacity operations, capacity refresh, USB mapping/cycling and verified zeroing |
-| `src/nothingthere_store.cpp` | `nothingthere-store.exe`: NTHFS1/NTHFS3 filesystem, authenticated encryption and sector allocation |
+| `src/ata_reader_test.cpp` | `bin/nothingthere-ata.exe` handles ATA identity and capacity operations, capacity refresh, USB mapping and cycling, and verified zeroing |
+| `src/nothingthere_store.cpp` | `bin/nothingthere-store.exe` handles the NTHFS1/NTHFS3 filesystem, authenticated encryption and sector allocation |
 | `src/store_crypto.h` | Windows CNG PBKDF2, AES-256-GCM, HMAC-SHA256 and secure-memory helpers |
 | `src/physical_store.h` | Exclusive physical-region opening and independent source/boundary guards |
 | `src/ata_transport.h` | ATA/SAT identity, capacity, sector transfer and cache flushing |

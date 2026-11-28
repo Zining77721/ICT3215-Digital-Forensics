@@ -1,4 +1,4 @@
-# NothingThere v0.9.2 encryption verification
+# NothingThere encryption verification
 
 This procedure demonstrates four separate claims:
 
@@ -31,7 +31,7 @@ and rejection of blank access to an encrypted vault.
 
 ## Create and verify through the GUI
 
-1. Run `NothingThereApp-v0.9.2.exe` as Administrator.
+1. Run `NothingThere.exe` as Administrator.
 2. Select **Detect disks**, choose the disposable disk and select **Test ATA**.
    Save the PASS output with the ATA model and serial.
 3. Choose the HPA size and run **Plan / shrink check**. Continue only after
@@ -82,7 +82,7 @@ the GUI hardware lifecycle above supplies that separate evidence.
 
 - Encryption makes content computationally unreadable without the password; it
   cannot guarantee that no future cryptanalytic or implementation flaw exists.
-- Paths, sizes and other HPA metadata are not encrypted in v0.9.2; they are HMAC-authenticated.
+- Paths, sizes and other HPA metadata are stored in plaintext with HMAC authentication.
 - Plaintext source files, individual exported copies, application memory and
   Windows artefacts outside the HPA are outside raw-HPA encryption protection.
 - Full-tree private 7z exports use an AES-256 inner archive and an AES-256 outer
