@@ -215,8 +215,8 @@ it, and the setting does not limit offline guesses against a copy of the vault.
 Password-protected vaults use NTHFS3. Every file is encrypted
 independently with AES-256-GCM. A 256-bit key is derived from the password and a
 random per-vault salt using PBKDF2-HMAC-SHA256 with 600,000 iterations. Every
-file has a random 96-bit nonce and a 128-bit authentication tag. Files are
-decrypted only after their tag verifies. The metadata snapshot is protected by
+file has a random 96-bit nonce and a 128-bit authentication tag. The backend
+returns plaintext only after authenticated decryption succeeds. The metadata snapshot is protected by
 HMAC-SHA256, so unauthorised changes are detected.
 
 In encrypted vaults, file contents and signatures are ciphertext in the HPA. A raw disk viewer or
@@ -233,7 +233,7 @@ Windows or a child process.
 | --- | --- |
 | File payload bytes and recognizable signatures | AES-256-GCM encrypted independently per file |
 | File integrity | 128-bit GCM authentication tag plus CRC-32 verification |
-| Password | Never stored; a key is derived with PBKDF2-HMAC-SHA256, a random 128-bit salt and 600,000 iterations |
+| Password | The vault stores the salt and a password verifier. The password remains in application memory during an open session. |
 | Filenames, paths, logical sizes, timestamps and allocation extents | Readable metadata, but covered by HMAC-SHA256 against undetected modification |
 | Per-file 96-bit nonces, GCM tags, vault salt and iteration count | Stored openly as required cryptographic parameters; they do not reveal the key |
 | Deleted/replaced HPA sectors | May retain old ciphertext until reused; plaintext file bytes were not written there by NTHFS3 |
@@ -317,7 +317,8 @@ coverage and verification limits.
 
 NTHFS3 uses the same reusable sector allocator as NTHFS1 format v2. A file can occupy several
 separate free ranges. Deletion and successful replacement release allocations
-for subsequent imports. The console reports allocated/free sectors and free bytes.
+for subsequent imports. The GUI console shows free bytes. The detailed backend
+listing also gives allocated and free sector counts.
 Releasing storage does not securely erase its contents.
 
 CRC-protected metadata snapshots describe the live tree. Small snapshots fit in
