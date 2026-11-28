@@ -716,29 +716,17 @@ int PlanHpa(unsigned int diskNumber, std::uint64_t requestedMiB) {
 }
 
 int TestDisk(unsigned int diskNumber) {
-    const auto path = PhysicalDrivePath(diskNumber);
-    HANDLE device = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                OPEN_EXISTING, 0, nullptr);
+    std::cout << "Read-only ATA identity/native-capacity, DCO and Windows/SCSI capacity queries will be sent.\n\n";
+    alignas(4096) std::array<UCHAR, kIdentifySize> identify{};
+    const auto [device, exitCode] = OpenDiskForInspection(diskNumber, identify);
     if (device == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        std::cerr << "Cannot open PhysicalDrive" << diskNumber << ". Windows error "
-                  << error << ": " << WindowsErrorMessage(error)
-                  << "\nRun this program from an Administrator terminal.\n";
-        return 2;
+        if (exitCode == 3)
+            std::cout << "\nVERDICT: FAIL/INCONCLUSIVE - ATA IDENTIFY did not complete.\n";
+        return exitCode;
     }
 
     std::cout << "Selected device:\n";
     PrintDeviceDescription(device, diskNumber);
-    std::cout << "\nRead-only ATA identity/native-capacity, DCO and Windows/SCSI capacity queries will be sent.\n\n";
-
-    alignas(4096) std::array<UCHAR, kIdentifySize> identify{};
-    if (!RunIdentify(device, identify)) {
-        std::cout << "\nVERDICT: FAIL/INCONCLUSIVE - ATA PASS-THROUGH(16) IDENTIFY did not "
-                     "complete.\n";
-        CloseHandle(device);
-        return 3;
-    }
 
     const auto model = IdentifyString(identify, 27, 20);
     const auto serial = IdentifyString(identify, 10, 10);

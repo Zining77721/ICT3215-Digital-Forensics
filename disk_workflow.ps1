@@ -99,6 +99,16 @@ function Get-GuardedDisk {
     [pscustomobject]@{ Disk = $disk; Ata = $ata }
 }
 
+function Get-DiskForSessionRecovery([int]$Number, [string]$Serial) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try { return Get-GuardedDisk -Number $Number -Serial $Serial }
+        catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Milliseconds 750
+        }
+    }
+}
+
 function Get-HpaPolicyPath {
     param([string]$Serial)
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -458,7 +468,7 @@ function Sync-WithReconnectWait {
 function Open-VerifiedNormalVolume {
     param([ref]$SelectedNumber, [string]$Serial, [string]$Identity,
           [UInt64]$ExpectedBytes, [UInt64]$NativeBytes, [string]$Operation, [UInt64]$HiddenMiB, [bool]$Wait)
-    if ($Operation -eq 'Close') { $null = Sync-WithReconnectWait $SelectedNumber $Serial $Identity $ExpectedBytes $NativeBytes $Operation $HiddenMiB $Wait }
+    if ($Operation -in @('Close','TripwireErase')) { $null = Sync-WithReconnectWait $SelectedNumber $Serial $Identity $ExpectedBytes $NativeBytes $Operation $HiddenMiB $Wait }
     else { $null = Sync-DiskCapacity $SelectedNumber.Value $Serial $Identity $ExpectedBytes $NativeBytes }
     $Number = [int]$SelectedNumber.Value
     Set-Disk -Number $Number -IsOffline $false -ErrorAction Stop
@@ -540,7 +550,8 @@ function Invoke-VaultWorkflowCore {
         throw 'Invalid disk number or HPA size.'
     }
     if ($Operation -notin @('Plan','DetectDestroy') -and !$Approved) { throw 'This operation requires explicit confirmation.' }
-    $initial = Get-GuardedDisk -Number $Number -Serial $Serial
+    $initial = if ($Operation -eq 'Open' -and $ResumeKey) { Get-DiskForSessionRecovery $Number $Serial }
+        else { Get-GuardedDisk -Number $Number -Serial $Serial }
     $identity = $initial.Disk.UniqueId
     $wasOffline = [bool]$initial.Disk.IsOffline
     if ($initial.Ata.TripwireMiB -gt 0 -and $Operation -in @('Plan','Prepare','Create')) {
@@ -573,6 +584,14 @@ function Invoke-VaultWorkflowCore {
     if ($eraseReceipt) {
         if ($Operation -notin @('TripwireErase','Destroy','Close')) {
             Write-Host 'NTH_TRIPWIRE_ERASE_PENDING'
+            if ($Operation -eq 'Open') {
+                Write-Host "NTH_VAULT_SIZE_MIB $($eraseReceipt.SizeMiB)"
+                Write-Host "NTH_SESSION_TARGET $($eraseReceipt.Target)"
+                if ($eraseReceipt.Stage -eq 'Erased') {
+                    Write-Host 'NTH_TRIPWIRE_ERASED'
+                    throw 'Vault erasure was verified. Use Close & hide vault to finish verifying drive capacity.'
+                }
+            }
             throw 'Tripwire erasure is pending. Retry Close with the original size, or use Erase & reclaim to finish recovery.'
         }
         if ([UInt64]$eraseReceipt.SizeMiB -ne $HiddenMiB) { throw 'HPA size does not match the pending tripwire erasure.' }
@@ -620,6 +639,9 @@ function Invoke-VaultWorkflowCore {
             if ($BaitTarget -cne $unlockTarget -or (!$eraseReceipt -and
                 (!$initial.Disk.IsOffline -or $initial.Ata.Current -ne $initial.Ata.Native))) {
                 throw 'Tripwire erasure refused because the original exposed vault session could not be verified.'
+            }
+            if ((!$eraseReceipt -or $eraseReceipt.Stage -ne 'Erased') -and [string]::IsNullOrEmpty($script:VaultPassword)) {
+                throw 'Erasing a tripwire-marked vault requires its password.'
             }
             $expected = $initial.Ata.Native - $hiddenBytes
             if ($initial.Ata.Current -notin @($initial.Ata.Native,$expected)) {
@@ -953,7 +975,7 @@ function Invoke-VaultWorkflowCore {
                 Write-Host 'The persistent setting was accepted, but the adapter reports the old capacity. With the disk offline, disconnect drive power, reconnect, re-detect its number, then retry this same operation. Do not recreate HPA storage or extend NTFS manually.'
             }
             if ($Operation -eq 'TripwireErase') {
-                Write-Host 'Tripwire erasure/concealment is incomplete. The pending receipt is retained. Retry Close & hide vault; after restarting, use Erase & reclaim or retry the Close workflow with the original size. Do not recreate storage.'
+                Write-Host 'Tripwire recovery is pending. The receipt is retained. Retry Close & hide vault. After restarting the app, select the same drive and use Open vault to load the pending recovery before retrying Close. Do not recreate storage.'
             }
             elseif ($wiped) { Write-Host 'HPA storage erasure succeeded. Permanent HPA removal and Windows native capacity must both verify before NTFS can extend. If a persistent command was rejected, power-cycle and retry Erase & reclaim.' }
             else { Write-Host 'Operation stopped. Drive left offline where its identity could be verified. Any completed shrinking has not been undone.' }

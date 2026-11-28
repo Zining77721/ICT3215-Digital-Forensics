@@ -53,6 +53,7 @@ function Reset-Fixture {
     $script:zeroChanged = $false
     $script:missingHeader = $false
     $script:stateCalls = 0
+    $script:stateFailures = 0
     $script:changeCapacityAt = 9999
     $script:diskMarker = $false
 }
@@ -62,6 +63,10 @@ function Invoke-NthBackend {
     $script:events.Add('backend:' + ($Arguments -join ' '))
     if ($Arguments -contains '--disk-state') {
         $script:stateCalls++
+        if ($script:stateFailures -gt 0) {
+            $script:stateFailures--
+            throw 'Simulated disk still waking up'
+        }
         if ($script:stateCalls -eq $script:changeCapacityAt) { $script:current -= 1MB }
         if ([int]$Arguments[2] -ne $script:disk.Number) { throw 'Disk number no longer available' }
         if ($script:cycleCount -and $script:cycleSupported -and $script:cycleWrongSerial) { throw 'ATA serial mismatch on returned drive' }
@@ -350,6 +355,10 @@ Assert-True ($script:disk.IsOffline -and (Get-Content -LiteralPath $eraseFile -R
 $script:events.Clear()
 Expect-Failure { Run-Workflow 'Open' } 'Tripwire erasure is pending'
 Assert-True (!($script:events -like 'backend:--restore-native*') -and !$script:events.Contains('verify-direct')) 'Pending erasure allowed reopening'
+$script:VaultPassword = ''
+Expect-Failure { Run-Workflow 'Close' } 'requires its password'
+Assert-True (!$script:events.Contains('zero-verified')) 'A passwordless Close entered unfinished erasure'
+$script:VaultPassword = 'Fixture vault password'
 $script:failAt = ''
 # Model a power reset that re-applied the saved HPA boundary after a partial erase.
 $script:current = $script:native - 512MB
@@ -365,6 +374,9 @@ $script:diskMarker = $true
 Expect-Failure { Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $false '' 0 0 0 $target } 'concealment failure'
 Assert-True ((Get-Content -LiteralPath $eraseFile -Raw | ConvertFrom-Json).Stage -eq 'Erased' -and $script:disk.IsOffline) 'Concealment failure lost the verified erasure checkpoint'
 $script:events.Clear()
+$script:VaultPassword = ''
+Expect-Failure { Run-Workflow 'Open' } 'Vault erasure was verified'
+Assert-True (!($script:events -like 'backend:--restore-native*') -and !$script:events.Contains('verify-direct')) 'Open exposed an erased reservation during recovery detection'
 $script:failAt = ''
 $script:zeroChanged = $true
 Expect-Failure { Run-Workflow 'Close' } 'Erased range changed'
@@ -373,6 +385,22 @@ $script:zeroChanged = $false
 Run-Workflow 'Close'
 Assert-True ($script:events.Contains('zero-read-only') -and !$script:events.Contains('zero-verified') -and $script:events.Contains('session-hidden')) 'Completed erasure was repeated or persistent concealment was lost'
 Assert-True (!(Test-Path -LiteralPath $eraseFile)) 'Successful recovery did not clear the checkpoint'
+
+Reset-Fixture
+Run-Workflow 'Create'
+Run-Workflow 'Close'
+Run-Workflow 'Open'
+$script:diskMarker = $true
+$script:failAt = 'bridge'
+$script:cycleSupported = $true
+$script:cycleAcceptedNoRefresh = $true
+$script:manualReconnectAfter = 1
+$script:events.Clear()
+Invoke-VaultWorkflow TripwireErase 1 512 'ATA-FIXTURE' $true $true '' 0 0 0 $target
+Assert-True ($script:events.Contains('manual-reconnect') -and $script:lastStageDisk -eq 6) 'Tripwire Close did not resume on the reconnected drive'
+Assert-True (@($script:events | Where-Object { $_ -eq 'zero-verified' }).Count -eq 1) 'Reconnection restarted erasure'
+Assert-True ($script:events.IndexOf('offline:False') -gt $script:events.IndexOf('manual-reconnect') -and !$script:disk.IsOffline) 'Tripwire Close did not wait for verified capacity before bringing the volume online'
+Assert-True (!(Test-Path -LiteralPath $eraseFile)) 'Tripwire Close retained the receipt after reconnection completed'
 
 Reset-Fixture
 Run-Workflow 'Create'
@@ -509,10 +537,16 @@ Assert-True (@($script:events | Where-Object { $_ -like 'resize:*' }).Count -eq 
 $key = Get-SessionTarget 'fixture' $script:native 512
 $script:current = $script:native - 512MB
 $script:disk.IsOffline = $false
+$script:stateFailures = 2
 $script:events.Clear()
 $resumed = @(Invoke-VaultWorkflow Open 1 512 'ATA-FIXTURE' $true $false $key 6>&1)
 Assert-True (($resumed -join "`n") -match "(?m)^NTH_SESSION_TARGET $key\r?$") 'Resume did not return the verified original target'
 Assert-True ($script:disk.IsOffline -and $script:current -eq $script:native -and $script:events.Contains('verify-direct')) 'Resume did not verify the reopened store'
+Assert-True ($script:stateFailures -eq 0) 'Recovery stopped before the drive became queryable'
+Reset-Fixture
+$script:stateFailures = 4
+Expect-Failure { Invoke-VaultWorkflow Open 1 512 'ATA-FIXTURE' $true $false $key } 'still waking up'
+Assert-True ($script:stateFailures -eq 1 -and !($script:events -match '^(offline:|backend:--restore-native|verify-direct)')) 'Recovery did not stop after three unsuccessful probes'
 foreach ($reason in @('identity','capacity','size','closed','boundary')) {
     Reset-Fixture
     $size = 512

@@ -5,9 +5,18 @@
 #include <winioctl.h>
 #include <ntddscsi.h>
 BOOL WINAPI SimulatedIoctl(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+HANDLE WINAPI SimulatedOpen(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+BOOL WINAPI SimulatedClose(HANDLE);
+void WINAPI SimulatedSleep(DWORD);
 #define DeviceIoControl SimulatedIoctl
+#define CreateFileW SimulatedOpen
+#define CloseHandle SimulatedClose
+#define Sleep SimulatedSleep
 #include "../src/ata_transport.h"
 #undef DeviceIoControl
+#undef CreateFileW
+#undef CloseHandle
+#undef Sleep
 #include <stdexcept>
 
 namespace {
@@ -17,6 +26,13 @@ bool shortTransfer = false, ataError = false;
 std::vector<UCHAR> media(native * 512, 0xa5);
 std::vector<std::uint32_t> chunkCounts;
 void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+struct InspectionFixture {
+    HANDLE openHandle{INVALID_HANDLE_VALUE};
+    unsigned opens{}, closes{}, waits{};
+    unsigned unavailableThrough{};
+    DWORD firstOpenError{};
+    bool legacyOnly{};
+} inspection;
 void Descriptor(SptdWithSense& packet, bool error) {
     packet.request.ScsiStatus = 2;
     packet.sense[0] = 0x72;
@@ -29,12 +45,49 @@ void Descriptor(SptdWithSense& packet, bool error) {
 void PowerCycle() { current = saved; persistentWrites = 0; }
 }
 
-BOOL WINAPI SimulatedIoctl(HANDLE, DWORD code, LPVOID input, DWORD, LPVOID, DWORD,
+HANDLE WINAPI SimulatedOpen(LPCWSTR path, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE) {
+    Check(PhysicalDrivePath(1) == path, "Inspection switched disk numbers");
+    Check(inspection.openHandle == INVALID_HANDLE_VALUE, "Inspection leaked the previous handle");
+    if (++inspection.opens == 1 && inspection.firstOpenError) {
+        SetLastError(inspection.firstOpenError);
+        return INVALID_HANDLE_VALUE;
+    }
+    inspection.openHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(inspection.opens));
+    return inspection.openHandle;
+}
+
+BOOL WINAPI SimulatedClose(HANDLE device) {
+    Check(device == inspection.openHandle, "Inspection closed the wrong handle");
+    inspection.openHandle = INVALID_HANDLE_VALUE;
+    ++inspection.closes;
+    return TRUE;
+}
+
+void WINAPI SimulatedSleep(DWORD milliseconds) {
+    Check(inspection.openHandle == INVALID_HANDLE_VALUE && milliseconds > 0,
+          "Inspection waited with a stale handle open");
+    ++inspection.waits;
+}
+
+BOOL WINAPI SimulatedIoctl(HANDLE device, DWORD code, LPVOID input, DWORD, LPVOID, DWORD,
                            LPDWORD returned, LPOVERLAPPED) {
     ++calls;
     if (code != IOCTL_SCSI_PASS_THROUGH_DIRECT) return FALSE;
     auto& packet = *static_cast<SptdWithSense*>(input);
     auto& req = packet.request;
+    const bool legacy = req.CdbLength == 12 && req.Cdb[0] == 0xa1;
+    if (req.Cdb[legacy ? 9 : 14] == 0xec) {
+        Check(device == inspection.openHandle && req.DataIn == SCSI_IOCTL_DATA_IN &&
+              req.DataTransferLength == kIdentifySize, "Inspection sent an invalid IDENTIFY request");
+        if (inspection.opens <= inspection.unavailableThrough) {
+            SetLastError(ERROR_DEV_NOT_EXIST);
+            return FALSE;
+        }
+        if (inspection.legacyOnly && !legacy) Descriptor(packet, true);
+        else static_cast<UCHAR*>(req.DataBuffer)[0] = 7;
+        *returned = sizeof(packet);
+        return TRUE;
+    }
     Check(req.Cdb[0] == 0x85 && req.CdbLength == 16, "Expected SAT(16), not SCSI block I/O");
     const std::uint32_t lba = req.Cdb[8] | (req.Cdb[10] << 8) | (req.Cdb[12] << 16) |
         ((req.Cdb[13] & 0x0f) << 24);
@@ -65,9 +118,47 @@ BOOL WINAPI SimulatedIoctl(HANDLE, DWORD code, LPVOID input, DWORD, LPVOID, DWOR
     return TRUE;
 }
 
+void TestInspectionRetry() {
+    alignas(4096) std::array<UCHAR, kIdentifySize> identify{};
+    inspection.unavailableThrough = 1;
+    auto result = OpenDiskForInspection(1, identify);
+    Check(result.exitCode == 0 && result.device == inspection.openHandle && identify[0] == 7 &&
+          inspection.opens == 2 && inspection.closes == 1 && inspection.waits == 1,
+          "Error 55 did not reopen the device before retrying IDENTIFY");
+    SimulatedClose(result.device);
+
+    inspection = {};
+    inspection.firstOpenError = ERROR_FILE_NOT_FOUND;
+    result = OpenDiskForInspection(1, identify);
+    Check(result.exitCode == 0 && inspection.opens == 2 && inspection.waits == 1,
+          "A temporarily missing device did not reopen");
+    SimulatedClose(result.device);
+
+    inspection = {};
+    inspection.unavailableThrough = 99;
+    result = OpenDiskForInspection(1, identify);
+    Check(result.exitCode == 3 && result.device == INVALID_HANDLE_VALUE &&
+          inspection.opens == 6 && inspection.closes == inspection.opens && inspection.waits == 5,
+          "An unavailable device exceeded the retry limit or leaked a handle");
+
+    inspection = {};
+    inspection.firstOpenError = ERROR_ACCESS_DENIED;
+    result = OpenDiskForInspection(1, identify);
+    Check(result.exitCode == 2 && inspection.opens == 1 && inspection.waits == 0,
+          "Inspection retried an access denial");
+
+    inspection = {};
+    inspection.legacyOnly = true;
+    result = OpenDiskForInspection(1, identify);
+    Check(result.exitCode == 0 && inspection.opens == 1 && inspection.waits == 0,
+          "Successful legacy IDENTIFY should reuse the original handle");
+    SimulatedClose(result.device);
+}
+
 int main() {
     const auto handle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(1));
     try {
+        TestInspectionRetry();
         Check(SetMaxAddress28(handle, 1535, true), "Persistent conceal failed");
         Check(current == 1536 && saved == 1536, "Persistent bit did not save boundary");
         PowerCycle();

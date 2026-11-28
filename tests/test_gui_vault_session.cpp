@@ -1173,9 +1173,17 @@ void TestVaultTripwireActions(HWND parent) {
     Check(CapturePendingTripwire(pending, Utf8ToWide(pending.output)) && !g_direct && g_tripwireErasePending &&
           g_directDisk == L"3" && g_directSize == L"64" && g_tripwireEraseTarget == std::wstring(64, L'A'),
           "a fresh installation did not capture the disk-marked recovery target without opening files");
+    Check(CloseNeedsPassword(), "unfinished erasure did not require authentication");
+    pending.output += "NTH_TRIPWIRE_ERASED\n";
+    Check(CapturePendingTripwire(pending, Utf8ToWide(pending.output)) && !CloseNeedsPassword(),
+          "Close prompted for a password after verified erasure");
+    const auto retry = WorkflowCommand(L"TripwireErase", g_directDisk, g_directSize, g_directSerial,
+        {}, {}, g_tripwireEraseTarget, {}, false);
+    Check(retry.find(L"-PasswordStdin") == std::wstring::npos && retry.find(L"-WaitForReconnect") != std::wstring::npos,
+          "verified erasure retry requested credentials or skipped reconnect handling");
     pending.display = kOpenText;
     Check(!CapturePendingTripwire(pending, Utf8ToWide(pending.output)), "file output supplied a pending recovery target");
-    g_tripwireErasePending = g_closePending = false;
+    g_tripwireErasePending = g_tripwireEraseVerified = g_closePending = false;
     g_tripwireEraseTarget.clear(); ResetGuided();
     const bool oldDirect = g_direct;
     struct Unavailable { bool direct, unencrypted, closing, stale, busy; };
@@ -1215,12 +1223,12 @@ void TestVaultTripwireActions(HWND parent) {
           "generated creation did not use the collision-free destination");
     SelectVaultRow(-1);
     Check(NewVaultTripwirePath() == L"/Tripwire (2).txt", "generated naming did not use the root when nothing was selected");
-    g_tripwireErasePending = true; g_closePending = true; g_direct = false;
+    g_tripwireErasePending = true; g_tripwireEraseVerified = true; g_closePending = true; g_direct = false;
     Check(!IsActionAvailable(ID_OPEN_HIDDEN) && !IsActionAvailable(ID_CREATE_TRIPWIRE) && IsActionAvailable(ID_SAVE_AND_HIDE),
         "pending erasure allowed reopening/creation or disabled recovery");
     g_guided = {GuidedFlow::TripwireErase, 1, L"1", L"ATA-FIXTURE", L"64"};
     ContinueGuided(parent);
-    Check(!g_direct && !g_tripwireErasePending && !g_closePending && g_tripwireEraseTarget.empty() &&
+    Check(!g_direct && !g_tripwireErasePending && !g_tripwireEraseVerified && !g_closePending && g_tripwireEraseTarget.empty() &&
           GetText(g_status).find(L"erased and verified") != std::wstring::npos,
           "successful tripwire erasure retained a session or reported only concealment");
     g_direct = oldDirect;

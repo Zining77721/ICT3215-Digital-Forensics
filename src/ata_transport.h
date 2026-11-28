@@ -190,11 +190,11 @@ bool IsDiskOffline(HANDLE device) {
     return QueryDiskOffline(device).value_or(false);
 }
 
-bool IsWindowsSystemDisk(unsigned int diskNumber) {
+std::optional<bool> QueryWindowsSystemDisk(unsigned int diskNumber) {
     wchar_t windowsDirectory[MAX_PATH]{};
     if (!GetWindowsDirectoryW(windowsDirectory, MAX_PATH) ||
         windowsDirectory[0] == L'\0' || windowsDirectory[1] != L':') {
-        return true; // Fail closed when the system volume cannot be resolved.
+        return std::nullopt;
     }
     std::wstring volumePath = L"\\\\.\\";
     volumePath.push_back(windowsDirectory[0]);
@@ -203,7 +203,7 @@ bool IsWindowsSystemDisk(unsigned int diskNumber) {
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                 OPEN_EXISTING, 0, nullptr);
     if (volume == INVALID_HANDLE_VALUE) {
-        return true;
+        return std::nullopt;
     }
     std::vector<std::uint8_t> buffer(4096);
     DWORD returned = 0;
@@ -212,7 +212,7 @@ bool IsWindowsSystemDisk(unsigned int diskNumber) {
         static_cast<DWORD>(buffer.size()), &returned, nullptr) != FALSE;
     CloseHandle(volume);
     if (!ok) {
-        return true;
+        return std::nullopt;
     }
     const auto* extents = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(buffer.data());
     for (DWORD index = 0; index < extents->NumberOfDiskExtents; ++index) {
@@ -221,6 +221,10 @@ bool IsWindowsSystemDisk(unsigned int diskNumber) {
         }
     }
     return false;
+}
+
+bool IsWindowsSystemDisk(unsigned int diskNumber) {
+    return QueryWindowsSystemDisk(diskNumber).value_or(true);
 }
 
 DiskLayoutSummary QueryDiskLayout(HANDLE device) {
@@ -444,7 +448,14 @@ std::uint64_t CurrentAddressableSectors(
            (static_cast<std::uint64_t>(IdentifyWord(identify, 61)) << 16);
 }
 
-bool RunIdentify(HANDLE device, std::array<UCHAR, kIdentifySize>& identify) {
+bool IsDeviceUnavailable(DWORD error) {
+    return error == ERROR_DEV_NOT_EXIST || error == ERROR_DEVICE_NOT_CONNECTED ||
+           error == ERROR_NOT_READY || error == ERROR_FILE_NOT_FOUND || error == ERROR_INVALID_HANDLE;
+}
+
+bool RunIdentify(HANDLE device, std::array<UCHAR, kIdentifySize>& identify,
+                 bool* deviceUnavailable = nullptr) {
+    if (deviceUnavailable) *deviceUnavailable = false;
     std::array<UCHAR, 16> cdb{};
     cdb[0] = 0x85;  // SCSI ATA PASS-THROUGH(16)
     cdb[1] = 0x08;  // PIO data-in protocol
@@ -477,10 +488,47 @@ bool RunIdentify(HANDLE device, std::array<UCHAR, kIdentifySize>& identify) {
     if (!legacyResult.ioctlSucceeded || legacyResult.scsiStatus != 0 ||
         legacyResult.dataTransferred < identify.size()) {
         PrintFailure("ATA IDENTIFY DEVICE via 12-byte SAT CDB", legacyResult);
+        if (deviceUnavailable)
+            *deviceUnavailable = IsDeviceUnavailable(result.windowsError) ||
+                                 IsDeviceUnavailable(legacyResult.windowsError);
         return false;
     }
     std::cout << "ATA IDENTIFY transport: legacy 12-byte SAT CDB\n";
     return true;
+}
+
+struct InspectionHandle {
+    HANDLE device;
+    int exitCode;
+};
+
+// Used by the read-only Test ATA command. The caller owns a successful handle.
+InspectionHandle OpenDiskForInspection(unsigned int diskNumber,
+                                       std::array<UCHAR, kIdentifySize>& identify) {
+    constexpr std::array<DWORD, 5> retryDelays{500, 1000, 2000, 3500, 5000};
+    const auto path = PhysicalDrivePath(diskNumber);
+    for (std::size_t attempt = 0;; ++attempt) {
+        const HANDLE device = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        int failure = 2;
+        bool deviceUnavailable = false;
+        if (device == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            deviceUnavailable = IsDeviceUnavailable(error);
+            std::cerr << "Cannot open PhysicalDrive" << diskNumber << ". Windows error "
+                      << error << ": " << WindowsErrorMessage(error) << "\n";
+            if (error == ERROR_ACCESS_DENIED)
+                std::cerr << "Run this program from an Administrator terminal.\n";
+        } else {
+            identify.fill(0);
+            if (RunIdentify(device, identify, &deviceUnavailable)) return {device, 0};
+            CloseHandle(device);
+            failure = 3;
+        }
+        if (!deviceUnavailable || attempt == retryDelays.size()) return {INVALID_HANDLE_VALUE, failure};
+        std::cout << "PhysicalDrive" << diskNumber << " is temporarily unavailable. Reopening it for ATA IDENTIFY.\n";
+        Sleep(retryDelays[attempt]);
+    }
 }
 
 DcoIdentifyResult RunDcoIdentify(HANDLE device) {

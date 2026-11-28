@@ -8,14 +8,21 @@ namespace {
 std::uint64_t fixtureCurrent = 8192;
 std::optional<std::uint64_t> fixtureNative = 8192;
 bool fixtureOffline = true, fixtureFeature = true, fixtureSerial = true;
+std::optional<STORAGE_BUS_TYPE> fixtureBus = BusTypeUsb;
+std::optional<bool> fixtureSystem = false;
+DWORD fixtureOpenError = ERROR_SUCCESS;
 std::uint64_t partitionEnd = 1024 * 1024;
 unsigned closes = 0, layoutQueries = 0, nativeQueries = 0;
 HANDLE WINAPI FixtureCreate(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE) {
+    if (fixtureOpenError != ERROR_SUCCESS) {
+        SetLastError(fixtureOpenError);
+        return INVALID_HANDLE_VALUE;
+    }
     return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(1));
 }
 BOOL WINAPI FixtureClose(HANDLE) { ++closes; return TRUE; }
-std::optional<STORAGE_BUS_TYPE> FixtureBus(HANDLE) { return BusTypeUsb; }
-bool FixtureSystem(unsigned) { return false; }
+std::optional<STORAGE_BUS_TYPE> FixtureBus(HANDLE) { return fixtureBus; }
+std::optional<bool> FixtureSystem(unsigned) { return fixtureSystem; }
 std::optional<bool> FixtureOffline(HANDLE) { return fixtureOffline; }
 bool FixtureIdentify(HANDLE,std::array<UCHAR,kIdentifySize>& data) {
     data.fill(0);
@@ -45,7 +52,7 @@ void Check(bool condition,const char* message) { if (!condition) throw std::runt
 #define CreateFileW FixtureCreate
 #define CloseHandle FixtureClose
 #define QueryBusType FixtureBus
-#define IsWindowsSystemDisk FixtureSystem
+#define QueryWindowsSystemDisk FixtureSystem
 #define QueryDiskOffline FixtureOffline
 #define RunIdentify FixtureIdentify
 #define QueryCredibleNativeSectors FixtureNative
@@ -54,7 +61,7 @@ void Check(bool condition,const char* message) { if (!condition) throw std::runt
 #undef CreateFileW
 #undef CloseHandle
 #undef QueryBusType
-#undef IsWindowsSystemDisk
+#undef QueryWindowsSystemDisk
 #undef QueryDiskOffline
 #undef RunIdentify
 #undef QueryCredibleNativeSectors
@@ -93,6 +100,29 @@ int main() {
         fixtureOffline = true; partitionEnd = 7000 * 512;
         Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,"overlapping partition accepted");
         Check(closes == 7,"source guard leaked an opened handle");
+
+        const auto checkRecovery = [&](bool expected, const char* message) {
+            diagnostics.str("");
+            Check(OpenVaultRegion({1,1,"FIXTURE"},base,sectors) == INVALID_HANDLE_VALUE,
+                  "unverified disk reached file access");
+            Check(diagnostics.str().find("NTH_DIRECT_SESSION_INVALID") != std::string::npos,
+                  "failed probe did not invalidate the session");
+            Check((diagnostics.str().find("NTH_SESSION_NEEDS_OPEN") != std::string::npos) == expected,
+                  message);
+        };
+        fixtureBus.reset();
+        checkRecovery(true, "missing USB properties did not allow recovery");
+        fixtureBus = BusTypeSata;
+        checkRecovery(false, "non-USB disk allowed recovery");
+        fixtureBus = BusTypeUsb;
+        fixtureSystem.reset();
+        checkRecovery(true, "unavailable system disk check did not allow recovery");
+        fixtureSystem = true;
+        checkRecovery(false, "system disk allowed recovery");
+        fixtureOpenError = ERROR_DEVICE_NOT_CONNECTED;
+        checkRecovery(true, "disconnected device did not allow recovery");
+        fixtureOpenError = ERROR_ACCESS_DENIED;
+        checkRecovery(false, "permanent access refusal allowed recovery");
         std::cerr.rdbuf(previous);
         std::cout << "ALL PHYSICAL SESSION GUARD TESTS PASSED - native exposure, power-cycle concealment, identity, layout and refusal diagnostics\n";
         return 0;

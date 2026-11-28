@@ -158,6 +158,7 @@ bool g_busy{};
 bool g_direct{};
 bool g_closePending{};
 bool g_tripwireErasePending{};
+bool g_tripwireEraseVerified{};
 std::wstring g_tripwireEraseTarget;
 bool g_reconnectPending{};
 bool g_sessionStale{};
@@ -388,7 +389,7 @@ void RefreshControlAvailability() {
 void SetDirectMode(bool active) {
     g_direct = active;
     if (active) {
-        g_tripwireErasePending = false;
+        g_tripwireErasePending = g_tripwireEraseVerified = false;
         g_tripwireEraseTarget.clear();
         g_sessionStale = false;
         g_closePending = false;
@@ -667,7 +668,8 @@ struct UnlockSettings {
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
                              const std::wstring& resumeTarget = {}, UnlockSettings unlock = {},
-                             const std::wstring& tripwireTarget = {}, const std::wstring& destroyTarget = {});
+                             const std::wstring& tripwireTarget = {}, const std::wstring& destroyTarget = {},
+                             bool passwordStdin = true);
 
 std::wstring TaskTitle(const std::wstring& display);
 
@@ -1017,11 +1019,11 @@ bool CapturePendingTripwire(const TaskResult& result, const std::wstring& output
     if (!CaptureOpenVaultSize(bounds, output)) return false;
     g_directDisk = g_guided.disk; g_directSerial = g_guided.serial; g_directSize = g_guided.size;
     g_tripwireErasePending = g_closePending = true;
+    g_tripwireEraseVerified = HasOutputLine(result.output, "NTH_TRIPWIRE_ERASED");
     g_tripwireEraseTarget = target;
     SetDirectMode(false);
     ClearVaultUi();
     ClearVaultPassword();
-    SetText(g_sessionLabel, L"Disk marked for erasure - file access is blocked on this installation too");
     return true;
 }
 
@@ -1146,7 +1148,10 @@ std::wstring FormatConsoleOutput(const TaskResult& result, const std::wstring& o
         else if (workflow && line == L"NTH_PERSISTENT_CONFIGURED") line = L"Concealment saved.";
         else if (line == L"NTH_UNLOCK_LOCKED") line = L"Unlock temporarily locked.";
         else if (line == L"NTH_PASSWORD_REJECTED") { begin = next; continue; }
-        else if (line == L"NTH_TRIPWIRE_ERASE_PENDING") line = L"Vault marked for erasure. File access is blocked.";
+        else if (workflow && line == L"NTH_TRIPWIRE_ERASE_PENDING")
+            line = HasOutputLine(result.output, "NTH_TRIPWIRE_ERASED") ? L"Vault contents erased. Close is pending." :
+                L"Vault marked for erasure. File access is blocked.";
+        else if (workflow && line == L"NTH_TRIPWIRE_ERASED") { begin = next; continue; }
         else if (line.rfind(L"VERIFY PASS", 0) == 0) line = L"Vault verified.";
         else if (line.rfind(L"ZERO VERIFY PASS -", 0) == 0) line = L"Erasure verified.";
         else if (line.rfind(L"DESTRUCTION VERDICT: PASS -", 0) == 0) line = L"Vault erased and verified.";
@@ -2055,7 +2060,8 @@ std::wstring OfflineCommand(const std::wstring& disk) {
 std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& disk,
                              const std::wstring& size, const std::wstring& serial,
                              const std::wstring& resumeTarget, UnlockSettings unlock,
-                             const std::wstring& tripwireTarget, const std::wstring& destroyTarget) {
+                             const std::wstring& tripwireTarget, const std::wstring& destroyTarget,
+                             bool passwordStdin) {
     // Process-scoped policy permits our locally built script without altering machine policy.
     std::vector<std::wstring> args{L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"RemoteSigned", L"-File",
         ToolPath(L"disk_workflow.ps1"), L"-Action", action, L"-DiskNumber", disk,
@@ -2065,7 +2071,7 @@ std::wstring WorkflowCommand(const std::wstring& action, const std::wstring& dis
         args.push_back(size);
     }
     if (action != L"Plan" && action != L"DetectDestroy") args.push_back(L"-Confirmed");
-    if (action == L"Create" || action == L"Open" || action == L"Close" || action == L"TripwireErase")
+    if (passwordStdin && (action == L"Create" || action == L"Open" || action == L"Close" || action == L"TripwireErase"))
         args.push_back(L"-PasswordStdin");
     if (action == L"Close" || action == L"Destroy" || action == L"TripwireErase") args.push_back(L"-WaitForReconnect");
     if (!resumeTarget.empty()) { args.push_back(L"-ResumeTarget"); args.push_back(resumeTarget); }
@@ -2097,16 +2103,23 @@ bool TripwireTriggered(const TaskResult& result) {
         HasOutputLine(result.output, "NTH_TRIPWIRE_ERASE");
 }
 
+bool CloseNeedsPassword() {
+    return !g_tripwireEraseVerified && g_vaultPassword.empty() && !g_legacyNoPassword;
+}
+
 void BeginTripwireErase(HWND window) {
     const std::wstring message = L"Processing vault...";
-    WriteAuditLog(L"Tripwire triggered. Starting verified erasure.\r\n");
-    if (!g_tripwireErasePending) g_tripwireEraseTarget = g_sessionTarget;
+    if (!g_tripwireErasePending) {
+        WriteAuditLog(L"Tripwire triggered. Starting verified erasure.\r\n");
+        g_tripwireEraseTarget = g_sessionTarget;
+    }
     g_tripwireErasePending = true;
     g_guided = {GuidedFlow::TripwireErase, 1, g_directDisk, g_directSerial, g_directSize};
+    const auto input = g_tripwireEraseVerified ? nthmem::String{} : PasswordLineInput();
     const auto command = WorkflowCommand(L"TripwireErase", g_directDisk, g_directSize, g_directSerial,
-        {}, {}, g_tripwireEraseTarget);
+        {}, {}, g_tripwireEraseTarget, {}, !input.empty());
     SetBusy(false, message.c_str());
-    RunAsync(window, command, L"Disk workflow: TripwireErase", PasswordLineInput());
+    RunAsync(window, command, L"Disk workflow: TripwireErase", input);
     g_closePending = true;
     SetDirectMode(false);
     ClearVaultUi();
@@ -2148,7 +2161,7 @@ void ContinueGuided(HWND window,
             runDetectedDestroy(window);
             return;
         }
-        g_tripwireErasePending = false;
+        g_tripwireErasePending = g_tripwireEraseVerified = false;
         g_tripwireEraseTarget.clear();
         g_sessionStale = false;
         SetDirectMode(false);
@@ -2160,7 +2173,7 @@ void ContinueGuided(HWND window,
         return;
     }
     if (g_guided.flow == GuidedFlow::TripwireErase) {
-        g_tripwireErasePending = false;
+        g_tripwireErasePending = g_tripwireEraseVerified = false;
         g_tripwireEraseTarget.clear();
         g_sessionStale = g_closePending = g_reconnectPending = false;
         SetDirectMode(false);
@@ -2422,7 +2435,7 @@ void HandleCommand(HWND window, int id, StoreCommandRunner runStore = RunStore,
             }
             break;
         case ID_SAVE_AND_HIDE:
-            if (g_vaultPassword.empty() && !g_legacyNoPassword && !PromptVaultPassword(window, false)) break;
+            if (CloseNeedsPassword() && !PromptVaultPassword(window, false)) break;
             if (g_reconnectPending || g_sessionStale) {
                 if (!RequireDiskNumber(window, disk)) break;
                 // A reconnect can change the number. The serial and size stay
@@ -2921,7 +2934,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                 result->exitCode = 1;
                 output += L"\r\nVault operation did not return verified completion. File access remains blocked.\r\n";
             }
-            CapturePendingTripwire(*result, output);
+            const bool pendingTripwire = CapturePendingTripwire(*result, output);
             if (result->exitCode == 0 && g_guided.flow == GuidedFlow::DestroyAndExtend &&
                 g_guided.stage == 0 && !CaptureDestroyPlan(*result, output)) {
                 result->exitCode = 1;
@@ -2969,20 +2982,24 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     HasOutputLine(result->output, "NTH_PASSWORD_REJECTED")) ClearVaultPassword();
                 const bool sessionLost = DirectSessionWasLost(*result, output);
                 const bool interruptedWrite = StoreWriteNeedsReopen(*result, output);
-                const bool reconnect = output.find(L"NTH_RECONNECT_REQUIRED") != std::wstring::npos;
+                const bool reconnect = result->display.rfind(L"Disk workflow:", 0) == 0 &&
+                    HasOutputLine(result->output, "NTH_RECONNECT_REQUIRED");
                 if (CaptureFailedOpenRecovery(*result, output)) {
                     // The workflow reports whether restoring the saved boundary completed.
                 } else if (sessionLost || interruptedWrite) {
                     EndStaleDirectSession(interruptedWrite);
-                } else if (g_guided.flow == GuidedFlow::TripwireErase) {
+                } else if (pendingTripwire || g_guided.flow == GuidedFlow::TripwireErase) {
                     g_closePending = true;
+                    g_tripwireEraseVerified = g_tripwireEraseVerified || TripwireErasureVerified(*result);
                     g_reconnectPending = reconnect;
                     SetDirectMode(false);
                     ClearVaultUi();
                     ClearVaultPassword();
-                    SetText(g_sessionLabel, L"Tripwire erasure incomplete");
-                    SetText(g_locationLabel, L"Drive offline. Do not create a replacement vault.");
-                    SetText(g_status, L"Retry Close & hide vault to finish erasure and concealment");
+                    SetText(g_sessionLabel, g_tripwireEraseVerified ? L"Vault erase verified — Close pending" : L"Tripwire erasure incomplete");
+                    SetText(g_locationLabel, reconnect ? L"Drive offline. Reconnect drive power." : L"File access is blocked.");
+                    SetText(g_status, reconnect ? L"Reconnect drive power, detect and select the drive, then retry Close & hide vault" :
+                        g_tripwireEraseVerified ? L"Retry Close & hide vault to verify drive capacity" :
+                        L"Retry Close & hide vault to finish erasure and concealment");
                 } else if (g_guided.flow == GuidedFlow::SaveAndHide) {
                     // SET MAX may have succeeded even though Windows verification failed.
                     // Do not keep a direct-edit session open against concealed sectors.
@@ -3010,6 +3027,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam,
                     sessionLost ? L"The editing session ended before this operation started.\n\nDetect and select the reconnected drive, then use Open vault. Do not create a replacement vault." :
                     reconnect ? L"The capacity setting was saved, but Windows still reports the old size. The drive is offline.\n\nReconnect drive power, detect and select it, then retry the same operation. Do not create a replacement vault." :
                     savedText ? L"Save failed. Your draft is still open. See Console for details." :
+                    g_tripwireEraseVerified ? L"Vault contents were erased and verified. Close is still pending. See Console, then retry Close & hide vault." :
                     g_tripwireErasePending ? L"Erasure or concealment is incomplete. See Console, then retry Close & hide vault. Do not create a replacement vault." :
                     unlockLocked ? L"Unlock temporarily locked. See Console for the unlock time." :
                     FailureSummary(*result).c_str(),

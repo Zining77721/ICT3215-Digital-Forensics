@@ -377,9 +377,10 @@ A port cycle requires its explicit confirmation.
 
 ## Interrupted sessions
 
-After an idle period, Windows may bring the disk online or the drive may return
-to its saved concealed capacity. If either condition is detected before a file
-operation starts, the app attempts **Open vault** once for the current session.
+After an idle period, Windows may bring the disk online, the drive may return to
+its saved concealed capacity, or the USB connection may briefly stop responding.
+If this happens before a file operation starts, the app attempts **Open vault**
+once for the current session and gives the drive a short time to become queryable.
 It checks the same disk number, ATA serial, Windows disk identity, native capacity
 and HPA size, takes the disk offline, and verifies the stored files. The pending
 action then runs with the original selection and any unsaved text.
@@ -527,13 +528,16 @@ Erasure retains all marker sectors until the remaining region has been flushed
 and verified zero, then clears the header markers and finally the discovery
 anchor. An interrupted erase may be incomplete, but its surviving markers remain
 portable. A local `hpa-state-*-tripwire-erase.json` checkpoint supplies additional
-recovery information. On another installation, **Open vault** refuses the
-marked vault and prepares a recovery target; **Close & hide vault** resumes after
-the original password is supplied. Alternatively use **Erase & reclaim**.
-Command-line Close recovery requires the original size, exact serial, `-Confirmed`
-and `-PasswordStdin`. If erasure was already locally recorded as completed, retries
-only read-verify zeros before concealing; changed data is refused. A completed
-tripwire leaves no usable vault filesystem; recreate storage only after recovery
+recovery information. After restarting, use **Open vault** on the same drive to
+load pending recovery, then click **Close & hide vault**. An unfinished erasure
+requires the original password. After verified erasure, Close can retry without a
+password. It read-verifies zeros before concealing the reservation and refuses
+changed data. If the app asks you to reconnect drive power, leave it open so it
+can verify capacity and resume Close.
+
+Command-line Close recovery requires the original size, exact serial and
+`-Confirmed`. Supply `-PasswordStdin` for an unfinished erasure. A completed
+tripwire leaves no usable vault filesystem. Recreate storage only after recovery
 and normal reclamation are done.
 
 If Open finds no vault header, it restores a known saved HPA boundary and returns
