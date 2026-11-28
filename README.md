@@ -9,7 +9,7 @@ concealment and verified destruction of the reserved storage.
 
 ## Build and launch
 
-Run from the project directory in PowerShell:
+To use the supplied Windows app, extract the entire repository and run `NothingThere.exe` as administrator. To rebuild from source and run the software tests, open PowerShell in the project directory:
 
 ```powershell
 .\build.ps1 -IncludeTests
@@ -53,9 +53,8 @@ directory as `-TestBinaryDirectory`.
 | `bin/` | ATA and filesystem backends |
 | `src/` | C++ sources, headers and Windows resource file |
 | `assets/` | Application icon assets |
-| `docs/` | Architecture reference and hardware acceptance checklist |
+| `docs/` | Architecture, hardware acceptance, encryption verification and editor memory cleanup |
 | `tests/` | Regression test sources and runners |
-| `df_proposal.pdf` | Project proposal |
 
 `hpa-state-*.json` receipts must stay with the application. They bind its saved
 HPA policy to a disk's identity and support reopening and reclamation recovery.
@@ -246,9 +245,9 @@ payload. This conclusion assumes a strong password, correct implementation and n
 plaintext copy elsewhere; password guessing, live-memory capture or an implementation
 flaw remain distinct attack paths.
 
-Existing NTHFS1 v1/v2 vaults are unencrypted. v0.8.2 refuses to treat one as an
-encrypted vault; export any required data, erase/reclaim that old vault, and
-create a new password-protected vault. Merely opening an old vault does not
+Existing NTHFS1 v1/v2 vaults are unencrypted. To migrate one, export and verify
+the files you need, reclaim the old reservation, create a new password-protected
+vault and import the verified files. Merely opening an old vault does not
 encrypt it. **Close & hide vault** can verify and conceal an already-open legacy
 vault so it is not stranded exposed; the console displays an explicit warning
 that its contents remain unencrypted. When opening or closing any unencrypted
@@ -298,8 +297,8 @@ Previously captured dumps, original files and exported copies are not erased.
    capture a full dump of the GUI process (`NothingThere.exe`) using its
    current PID. This is the control capture: the marker should be recoverable.
 3. Close only the text editor, leave the main app running, and immediately capture
-   a second full dump. Afterwards, conceal the HPA and exit normally. Repeat the
-   same sequence with a fresh instance of the other build.
+   a second full dump. Afterwards, conceal the HPA and exit normally. If comparing
+   two builds, repeat both captures with a fresh instance of the second build.
 4. Search each entire dump for the marker in both ASCII/UTF-8 and UTF-16LE. In a
    hex editor, dots between UTF-16LE letters usually represent zero bytes, not
    literal periods; use Unicode text search or the corresponding hex bytes.
@@ -431,8 +430,10 @@ diagnostic record; the HPA receipt supplies the guarded reclamation state.
 
 ## Private 7z export
 
-**Export private 7z** asks for a destination and reports **PRIVATE 7Z EXPORT PASS**
-after publishing a complete archive. It uses the current encrypted-vault password,
+Use **Export private 7z** on a vault containing only ordinary entries. A whole-vault
+export that encounters an armed entry can permanently erase the vault.
+On success, the GUI shows **Archive exported** and the diagnostic log records
+`PRIVATE 7Z EXPORT PASS`. The export uses the current encrypted-vault password,
 so no password is placed on a command line or in the log. It preserves the live
 hierarchy, filenames, empty folders/files and supported timestamps. Contents are
 authenticated by the inner WinZip AES-256 layer and were already authenticated and
@@ -458,20 +459,17 @@ without placing plaintext files on disk during export.
 
 Direct filesystem commands require a prepared, offline disk with native ATA
 capacity exposed. The GUI coordinates disk preparation and capacity changes
-through `disk_workflow.ps1`. Run the commands below from the application folder.
+through `disk_workflow.ps1`. For normal interactive access, use **Open vault** in
+the GUI. For the backend's supported syntax, run the following from the application folder:
 
-```text
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL list
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL verify
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL mkdir /documents
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL put SOURCE /documents/file.txt
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL get /documents/file.txt OUTPUT
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL rename /documents/file.txt /documents/renamed.txt
-.\bin\nothingthere-store.exe --disk N --size-mib M --serial ATA_SERIAL delete /documents/renamed.txt
+```powershell
+.\bin\nothingthere-store.exe
 ```
 
-The backend also supports file-backed images for software testing. Run it without
-arguments to inspect its command syntax. Use the GUI's **Erase & reclaim** for
+For encrypted physical access, the GUI supplies the backend's `--password-stdin`
+option and a length-framed password over a pipe. Existing unencrypted vaults
+use the explicit `--legacy-no-password` mode. The backend also supports file-backed
+images for software testing. Use the GUI's **Erase & reclaim** for
 coordinated erasure, permanent capacity restoration and NTFS extension.
 
 ### Destructive tripwire files
